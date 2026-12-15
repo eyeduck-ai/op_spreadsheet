@@ -115,6 +115,8 @@ function buildHeaderColumnMap_(sheet, headerByKey, fieldKeys, options) {
   (fieldKeys || []).forEach(key => {
     headerToKey[headerByKey[key]] = key;
   });
+  // Read existing event columns, but never require or append them on a new sheet.
+  if (headerByKey.EVENT_ID) headerToKey[headerByKey.EVENT_ID] = 'EVENT_ID';
   (settings.aliases || []).forEach(alias => {
     headerToKey[alias.header] = alias.key;
   });
@@ -439,7 +441,6 @@ function ensureColumnCapacity_(sheet, requiredColumns) {
 
 function ensureManagedHeaders_(sheet, kind) {
   const isFu = kind === 'FU';
-  const fieldKeys = isFu ? CONFIG.FIELD_KEYS : CONFIG.MONTHLY_FIELD_KEYS;
   const headerByKey = isFu
     ? CONFIG.FIELD_HEADERS
     : CONFIG.MONTHLY_FIELD_HEADERS;
@@ -453,23 +454,7 @@ function ensureManagedHeaders_(sheet, kind) {
     sheet.getRange(1, 1, 1, preferredHeaders.length)
       .setValues([preferredHeaders]);
   } else {
-    // 舊欄名只作一次性相容升級，不建立第二個 event ID 欄。
-    if (!info.columns.EVENT_ID) {
-      const legacyColumn = info.headers.findIndex(value => {
-        return LEGACY_EVENT_ID_HEADERS.indexOf(toCellText_(value)) !== -1;
-      });
-      if (legacyColumn >= 0) {
-        sheet.getRange(1, legacyColumn + 1)
-          .setValue(headerByKey.EVENT_ID);
-      }
-    } else {
-      const currentHeader = toCellText_(info.headers[info.columns.EVENT_ID - 1]);
-      if (LEGACY_EVENT_ID_HEADERS.indexOf(currentHeader) !== -1) {
-        sheet.getRange(1, info.columns.EVENT_ID)
-          .setValue(headerByKey.EVENT_ID);
-      }
-    }
-
+    // Leave legacy event headers and bindings untouched until worker migration.
     if (!isFu && info.columns.TIME) {
       const currentTimeHeader = toCellText_(info.headers[info.columns.TIME - 1]);
       if (LEGACY_MONTHLY_TIME_HEADERS.indexOf(currentTimeHeader) !== -1) {
@@ -942,8 +927,9 @@ function getMonthlyStructureIssues_(sheet, scan) {
       type: item.eventId ? 'monthly_hybrid_date_event_id' : 'monthly_invalid_date_header',
       row: item.row,
       eventId: item.eventId,
-      message:
-        '刀日標題需有有效完整日期、高榮或聯醫、◆ 刀日且 CalendarEventId 空白；原資料已保留，請人工核對。'
+      message: `${sheet.getName()} 第 ${item.row} 列` + (item.eventId
+        ? '的刀日標題含舊版 CalendarEventId，請核對原排程。'
+        : '的刀日標題不完整，請核對日期、院區（高榮或聯醫）與「◆ 刀日」標記。')
     });
   });
   result.orphans.forEach(item => {
@@ -1249,8 +1235,10 @@ function buildOrphanIdentityRule_(sheet, columns, maxRows) {
   // A name alone is valid, and a day header has a marker in CHART_NO.
   // A native rule also reacts to API edits without an onEdit scan.
   const length = key => `LEN(TRIM($${columnToLetter_(columns[key])}2&""))`;
-  const formula = `=AND(${length('CHART_NO')}=0,${length('NAME')}=0,` +
-    `OR(${length('EVENT_ID')}>0,${length('SYNC_ID')}>0),` +
+  const hasIdentity = columns.EVENT_ID
+    ? `OR(${length('EVENT_ID')}>0,${length('SYNC_ID')}>0)`
+    : `${length('SYNC_ID')}>0`;
+  const formula = `=AND(${length('CHART_NO')}=0,${length('NAME')}=0,${hasIdentity},` +
     `N("${CONDITIONAL_FORMAT_MARKER_PREFIX}ORPHAN_ID")=0)`;
   return SpreadsheetApp.newConditionalFormatRule()
     .whenFormulaSatisfied(formula)
@@ -2410,8 +2398,8 @@ function rebuildMonthlySheetSorted_(sheet, options) {
     scanMonthlyBlocks_(sheet, columns);
   if (scan.hybrids.length) {
     throw new Error(
-      `${sheet.getName()} 有完整日期與 CalendarEventId 並存的混合列：` +
-      scan.hybrids.map(item => item.row).join('、')
+      `${sheet.getName()} 以下列的刀日標題不完整或與排程資料混在一起，請核對第 ` +
+      scan.hybrids.map(item => item.row).join('、') + ' 列。'
     );
   }
   const markerConflicts = scan.markerIssues.filter(item => {
@@ -2614,7 +2602,7 @@ function insertPatientAtBlockEnd_(
   const targetRange = targetRow <= sheet.getMaxRows()
     ? sheet.getRange(targetRow, 1, 1, lastColumn) : null;
   // Reuse only a truly empty row inside this block. Empty-display formulas and
-  // manual notes are data; inserting a complete row preserves them and both IDs.
+  // manual notes are data; inserting a complete row preserves them and existing IDs.
   const reusable = targetRange && (!nextHeaderRow || targetRow < nextHeaderRow) &&
     [targetRange.getValues(), targetRange.getFormulas(), targetRange.getNotes()]
       .every(rows => rows.every(row => row.every(value => value === '' || value === null)));

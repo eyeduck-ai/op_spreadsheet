@@ -37,7 +37,8 @@ function getAnnualArchiveHeaderInfo_(sheet) {
     1,
     1,
     lastColumn
-  ).getValues()[0].map(toCellText_);
+  ).getValues()[0].map(toCellText_).map(header =>
+    LEGACY_EVENT_ID_HEADERS.includes(header) ? CONFIG.MONTHLY_FIELD_HEADERS.EVENT_ID : header);
   const occurrences = {};
   headers.forEach((header, index) => {
     if (!header) return;
@@ -154,7 +155,7 @@ function scanAnnualArchiveStructure_(sheet) {
       if (rowType === ARCHIVE_ROW_TYPES.DATE) current.blockCount++;
       if (rowType === ARCHIVE_ROW_TYPES.PATIENT) current.patientCount++;
     }
-    const eventId = toCellText_(rowValues[info.eventColumn - 1]);
+    const eventId = info.eventColumn ? toCellText_(rowValues[info.eventColumn - 1]) : '';
     if (eventId) {
       if (rowType !== ARCHIVE_ROW_TYPES.PATIENT) {
         throw new Error(
@@ -203,7 +204,7 @@ function getAnnualArchiveEventIdLocations_(spreadsheet, archives) {
         0,
         sheet.getLastRow() - ANNUAL_ARCHIVE_HEADER_ROW
       );
-      if (!rowCount) return;
+      if (!info.eventColumn || !rowCount) return;
       const firstSystemColumn = Math.min(
         info.eventColumn,
         info.sourceMonthColumn,
@@ -256,7 +257,7 @@ function getAnnualArchiveEventIdLocations_(spreadsheet, archives) {
 
 function getMonthlyCustomHeaders_(headers) {
   const standard = {};
-  CONFIG.MONTHLY_HEADERS.filter(Boolean).forEach(header => {
+  CONFIG.MONTHLY_HEADERS.concat(CONFIG.MONTHLY_FIELD_HEADERS.EVENT_ID).filter(Boolean).forEach(header => {
     standard[header] = true;
   });
   const seen = {};
@@ -335,8 +336,8 @@ function buildArchiveSourceSection_(sheet) {
   const scan = scanMonthlyBlocks_(sheet, columns);
   if (scan.hybrids.length) {
     throw new Error(
-      `${month} 有完整日期與 CalendarEventId 並存的混合列：` +
-      scan.hybrids.map(item => item.row).join('、')
+      `${month} 以下列的刀日標題不完整或與排程資料混在一起，請核對第 ` +
+      scan.hybrids.map(item => item.row).join('、') + ' 列。'
     );
   }
   if (scan.markerIssues.length) {
@@ -473,9 +474,7 @@ function remapArchiveSnapshot_(source, sourceHeaders, outputHeaders, month, type
 
 function getNewAnnualArchiveHeaders_(sections) {
   const eventHeader = CONFIG.MONTHLY_FIELD_HEADERS.EVENT_ID;
-  const standardVisible = CONFIG.MONTHLY_HEADERS.filter(header => {
-    return header !== eventHeader;
-  });
+  const hasLegacyEvents = (sections || []).some(section => (section.headers || []).includes(eventHeader));
   const custom = [];
   const seen = {};
   (sections || []).forEach(section => {
@@ -485,8 +484,7 @@ function getNewAnnualArchiveHeaders_(sections) {
       custom.push(header);
     });
   });
-  return standardVisible.concat(custom, [
-    eventHeader,
+  return CONFIG.MONTHLY_HEADERS.concat(custom, hasLegacyEvents ? [eventHeader] : [], [
     ANNUAL_ARCHIVE_SOURCE_MONTH_HEADER,
     ANNUAL_ARCHIVE_ROW_TYPE_HEADER
   ]);
@@ -535,29 +533,17 @@ function initializeAnnualArchiveSheet_(sheet, year, headers, backupName) {
 
 function ensureAnnualArchiveCustomHeaders_(sheet, sections) {
   let info = getAnnualArchiveHeaderInfo_(sheet);
-  const desired = [];
-  const seen = {};
-  sections.forEach(section => {
-    section.customHeaders.forEach(header => {
-      if (!info.columns[header] && !seen[header]) {
-        seen[header] = true;
-        desired.push(header);
-      }
-    });
-  });
+  const desired = getNewAnnualArchiveHeaders_(sections).filter(header =>
+    header && !info.columns[header]);
   if (!desired.length) return info;
-  sheet.insertColumnsBefore(info.eventColumn, desired.length);
-  sheet.getRange(
-    ANNUAL_ARCHIVE_HEADER_ROW,
-    info.eventColumn,
-    1,
-    desired.length
-  ).setValues([desired]);
-  if (typeof sheet.showColumns === 'function') {
-    sheet.showColumns(info.eventColumn, desired.length);
-  }
+  const insertAt = info.eventColumn || info.syncColumn;
+  sheet.insertColumnsBefore(insertAt, desired.length);
+  sheet.getRange(ANNUAL_ARCHIVE_HEADER_ROW, insertAt, 1, desired.length).setValues([desired]);
   desired.forEach((header, index) => {
-    sheet.setColumnWidth(info.eventColumn + index, 120);
+    const column = insertAt + index;
+    if (header === CONFIG.MONTHLY_FIELD_HEADERS.EVENT_ID) sheet.hideColumns(column);
+    else if (typeof sheet.showColumns === 'function') sheet.showColumns(column);
+    sheet.setColumnWidth(column, 120);
   });
   info = getAnnualArchiveHeaderInfo_(sheet);
   return info;
@@ -570,7 +556,7 @@ function hideAnnualArchiveSystemColumns_(sheet) {
     info.syncColumn,
     info.sourceMonthColumn,
     info.rowTypeColumn
-  ].sort((left, right) => left - right);
+  ].filter(Boolean).sort((left, right) => left - right);
   systemColumns.forEach(column => {
     sheet.hideColumns(column);
   });
@@ -1147,7 +1133,7 @@ function finalizeAnnualArchiveTransaction_(spreadsheet, transaction) {
   const scan = scanScheduleEventBindings_(spreadsheet);
   if (scan.duplicateIds.length) {
     throw new Error(
-      `封存後 CalendarEventId 重複：${scan.duplicateIds.join('、')}。`
+      '封存後 CalendarEventId 重複，請核對舊版刀表。'
     );
   }
   const currentFingerprint = fingerprintEventIdSet_(

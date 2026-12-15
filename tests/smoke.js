@@ -696,7 +696,7 @@ function testIolListReadsOnlyRequestedDateDisplayRows() {
 }
 
 function testVersionAndModuleSplit() {
-  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.12.15.2');
+  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.12.15.3');
   assert.strictEqual(evaluate('typeof processRowChange'), 'function');
   assert.strictEqual(evaluate('typeof processCalendarStructureChange'), 'function');
   assert.strictEqual(evaluate('typeof createMonthlySurgerySheet'), 'function');
@@ -710,11 +710,39 @@ function testVersionAndModuleSplit() {
   assert.ok(sourceByFile['code.js'].includes('workflows.js'));
 }
 
-function testOnlyCalendarEventIdIsCanonicalSystemField() {
-  assert.deepStrictEqual(plain(evaluate('CONFIG.SYSTEM_FIELD_KEYS')), ['EVENT_ID', 'SYNC_ID']);
+function legacyHeaders(kind = 'MONTHLY') {
+  const headers = plain(evaluate(kind === 'FU' ? 'CONFIG.HEADERS' : 'CONFIG.MONTHLY_HEADERS'));
+  headers.splice(headers.indexOf('ScheduleSyncId'), 0, 'CalendarEventId');
+  return headers;
+}
+
+function testOnlyScheduleSyncIdIsRequired() {
+  for (const kind of ['FU', 'MONTHLY']) {
+    const name = kind === 'FU' ? 'FU' : '202610';
+    const fresh = new FakeSheet(name, 904, [[]]);
+    const state = prepareIdentitySheet(fresh);
+    const columns = call('ensureManagedHeaders_', fresh, kind);
+    assert.strictEqual(columns.EVENT_ID, undefined);
+    assert.ok(columns.SYNC_ID > 0);
+    assert.deepStrictEqual(state.hidden, [columns.SYNC_ID]);
+    assert.strictEqual(fresh.rows[0].includes('CalendarEventId'), false);
+    for (const alias of ['日曆eventID', '日曆apiEventID', 'CalendarEventId']) {
+      const headers = [alias, ...fresh.rows[0]];
+      const old = new FakeSheet(name, 905, [headers, ['existing-event']]);
+      const legacyState = prepareIdentitySheet(old);
+      const found = call('ensureManagedHeaders_', old, kind);
+      assert.strictEqual(found.EVENT_ID, 1);
+      assert.strictEqual(old.valueAt(1, 1), alias);
+      assert.strictEqual(old.valueAt(2, 1), 'existing-event');
+      assert.deepStrictEqual(legacyState.hidden, [1, found.SYNC_ID]);
+      const duplicate = new FakeSheet(name, 906, [[alias, ...legacyHeaders(kind)]]);
+      assert.throws(() => call('ensureManagedHeaders_', duplicate, kind), /重複/);
+    }
+  }
+  assert.deepStrictEqual(plain(evaluate('CONFIG.SYSTEM_FIELD_KEYS')), ['SYNC_ID']);
   assert.deepStrictEqual(
     plain(evaluate('CONFIG.MONTHLY_SYSTEM_FIELD_KEYS')),
-    ['EVENT_ID', 'SYNC_ID']
+    ['SYNC_ID']
   );
   assert.strictEqual(
     evaluate('CONFIG.FIELD_HEADERS.EVENT_ID'),
@@ -935,7 +963,7 @@ function testMixedPastePreservesTimeAndDateFormulasAndIntentionalBlanks() {
     assert.strictEqual(values[columns.HOSPITAL - 1], '');
     assert.strictEqual(values[columns.GA - 1], '');
     assert.strictEqual(values[columns.SYNC_ID - 1], '');
-    assert.strictEqual(values[columns.EVENT_ID - 1], '');
+    assert.strictEqual(columns.EVENT_ID, undefined);
   });
 }
 
@@ -1139,7 +1167,7 @@ function testMonthCreationSerializesDayAppendsAfterPrompt() {
 
 
 function testAppendDayPreservesOccupiedTemplateAndHiddenIds() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const headers = legacyHeaders().reverse();
   const day = headers.map(key => ({ '日期／報到時間': new Date(2026, 10, 1),
     '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: 'a'.repeat(32) })[key] || '');
   const blankRows = evaluate('MONTHLY_TEMPLATE_BLANK_ROWS');
@@ -1338,8 +1366,8 @@ function testMonthlyHeaderMarkerNeverOverwritesExistingChartCell() {
 }
 
 function testMonthlyStructureIssuesReportHybridAndMissingMarker() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS'));
-  const columns = monthlyColumns();
+  const headers = legacyHeaders();
+  const columns = call('getRequiredMonthlyColumns_', new FakeSheet('202608', 77, [headers]));
   const dateHeader = Array(headers.length).fill('');
   dateHeader[columns.TIME - 1] = new Date(2026, 7, 10);
   dateHeader[columns.NAME - 1] = '刀日備註';
@@ -1527,19 +1555,19 @@ function testFuNativeSortUsesOneSortAndPreservesNotes() {
     Object.entries(plain(evaluate('CONFIG.FIELD_HEADERS')))
       .map(([key, header]) => [key, headers.indexOf(header) + 1])
   );
-  const makeRow = (name, date, eventId) => {
+  const makeRow = (name, date, syncId) => {
     const row = Array(headers.length).fill('');
     row[columns.NAME - 1] = name;
     row[columns.DATE - 1] = date;
-    row[columns.EVENT_ID - 1] = eventId;
+    row[columns.SYNC_ID - 1] = syncId;
     return row;
   };
   const sheet = new FakeSheet('FU', 301, [
     headers,
-    makeRow('較晚', new Date(2026, 7, 20), 'event-late'),
+    makeRow('較晚', new Date(2026, 7, 20), 'sync-late'),
     makeRow('無日期', '', ''),
-    makeRow('同日甲', new Date(2026, 7, 10), 'event-a'),
-    makeRow('同日乙', new Date(2026, 7, 10), 'event-b')
+    makeRow('同日甲', new Date(2026, 7, 10), 'sync-a'),
+    makeRow('同日乙', new Date(2026, 7, 10), 'sync-b')
   ]);
   sheet.setNoteAt(2, columns.PLAN, '人工 note');
   const result = call('rebuildFuSheetSorted_', sheet);
@@ -1548,6 +1576,7 @@ function testFuNativeSortUsesOneSortAndPreservesNotes() {
     [2, 3, 4, 5].map(row => sheet.valueAt(row, columns.NAME)),
     ['同日甲', '同日乙', '較晚', '無日期']
   );
+  assert.strictEqual(sheet.valueAt(4, columns.SYNC_ID), 'sync-late');
   assert.strictEqual(sheet.noteAt(4, columns.PLAN), '人工 note');
   assert.strictEqual(sheet.calls.sort, 1);
   assert.strictEqual(sheet.calls.insertColumnsAfter, 1);
@@ -1563,17 +1592,17 @@ function testFuNativeSortSkipsAlreadySortedRows() {
     Object.entries(plain(evaluate('CONFIG.FIELD_HEADERS')))
       .map(([key, header]) => [key, headers.indexOf(header) + 1])
   );
-  const makeRow = (name, date, eventId) => {
+  const makeRow = (name, date, syncId) => {
     const row = Array(headers.length).fill('');
     row[columns.NAME - 1] = name;
     row[columns.DATE - 1] = date;
-    row[columns.EVENT_ID - 1] = eventId;
+    row[columns.SYNC_ID - 1] = syncId;
     return row;
   };
   const sheet = new FakeSheet('FU', 304, [
     headers,
-    makeRow('較早', new Date(2026, 7, 10), 'event-early'),
-    makeRow('較晚', new Date(2026, 7, 20), 'event-late'),
+    makeRow('較早', new Date(2026, 7, 10), 'sync-early'),
+    makeRow('較晚', new Date(2026, 7, 20), 'sync-late'),
     makeRow('無日期', '', '')
   ]);
   const fastState = { values: sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues(), columns };
@@ -1640,23 +1669,23 @@ function testMonthlyNativeSortPreservesBlocksAndUsesOneSort() {
     row[columns.NAME - 1] = memo;
     return row;
   };
-  const makePatient = (time, name, eventId) => {
+  const makePatient = (time, name, syncId) => {
     const row = Array(headers.length).fill('');
     row[columns.TIME - 1] = time;
     row[columns.NAME - 1] = name;
-    row[columns.EVENT_ID - 1] = eventId;
+    row[columns.SYNC_ID - 1] = syncId;
     return row;
   };
   const sheet = new FakeSheet('202608', 303, [
     headers,
     makeHeader(new Date(2026, 7, 24), '較晚刀日'),
-    makePatient('PM', '文字時間', 'event-pm'),
-    makePatient('09:00', '早上', 'event-am'),
+    makePatient('PM', '文字時間', 'sync-pm'),
+    makePatient('09:00', '早上', 'sync-am'),
     Array(headers.length).fill(''),
     Array(headers.length).fill(''),
     makeHeader(new Date(2026, 7, 10), '較早刀日'),
-    makePatient('12:00', '中午', 'event-noon'),
-    makePatient('08:00', '最早', 'event-first')
+    makePatient('12:00', '中午', 'sync-noon'),
+    makePatient('08:00', '最早', 'sync-first')
   ]);
   sheet.setNoteAt(2, columns.NAME, '刀日人工 note');
   const result = call('rebuildMonthlySheetSorted_', sheet);
@@ -1679,6 +1708,7 @@ function testMonthlyNativeSortPreservesBlocksAndUsesOneSort() {
     [11, 12].map(row => sheet.valueAt(row, columns.NAME)),
     ['早上', '文字時間']
   );
+  assert.strictEqual(sheet.valueAt(3, columns.SYNC_ID), 'sync-first');
   assert.strictEqual(sheet.noteAt(10, columns.NAME), '刀日人工 note');
   assert.strictEqual(sheet.calls.sort, 1);
   assert.strictEqual(sheet.calls.insertColumnsAfter, 1);
@@ -1695,18 +1725,18 @@ function testMonthlyNativeSortSkipsAlreadySortedSheet() {
   header[columns.TIME - 1] = new Date(2026, 7, 10);
   header[columns.HOSPITAL - 1] = '高榮';
   header[columns.CHART_NO - 1] = marker;
-  const makePatient = (time, name, eventId) => {
+  const makePatient = (time, name, syncId) => {
     const row = Array(headers.length).fill('');
     row[columns.TIME - 1] = time;
     row[columns.NAME - 1] = name;
-    row[columns.EVENT_ID - 1] = eventId;
+    row[columns.SYNC_ID - 1] = syncId;
     return row;
   };
   const sheet = new FakeSheet('202608', 305, [
     headers,
     header,
-    makePatient('08:00', '較早', 'event-early'),
-    makePatient('12:00', '較晚', 'event-late'),
+    makePatient('08:00', '較早', 'sync-early'),
+    makePatient('12:00', '較晚', 'sync-late'),
     ...Array.from(
       { length: 5 },
       () => Array(headers.length).fill('')
@@ -1807,7 +1837,8 @@ function testManagedRowFormattingUsesRangeListsAndLeavesCustomColumnAlone() {
   const formatted = sheet.calls.rangeLists.flat();
   assert.strictEqual(formatted.includes('A2'), false);
   assert.ok(formatted.includes('B2'));
-  assert.ok(formatted.includes('D2'));
+  assert.ok(formatted.includes('L2'));
+  assert.strictEqual(formatted.includes('D2'), false, 'Legacy event fields stay untouched');
   assert.strictEqual(
     sheet.calls.getRange - beforeRangeCalls,
     1,
@@ -2706,7 +2737,7 @@ function testPermanentArchiveIsPrivateTransactionalAndCalendarFree() {
 }
 
 function testAnnualArchiveStructureUsesProtectedSystemMetadata() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS'))
+  const headers = legacyHeaders()
     .filter(Boolean)
     .concat(['ArchiveSourceMonth', 'ArchiveRowType']);
   const rows = Array.from({ length: 9 }, () => Array(headers.length).fill(''));
@@ -2836,7 +2867,7 @@ function testSystemNotesPreserveManualNotes() {
 
 
 function makeMonthlyReorderFixture() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const headers = legacyHeaders().reverse();
   const makeRow = fields => headers.map(header => fields[header] || '');
   const sheet = new FakeSheet('202609', 909, [headers,
     makeRow({ '日期／報到時間': new Date(2026, 8, 10), '醫院': '高榮', '病歷號': '◆ 刀日' }),
@@ -3064,7 +3095,11 @@ function testInsertDayWritesSelectedCampusAndRejectsDuplicateIdentityBeforeWriti
 }
 
 function testEmptyDayUsesOnlyTheSelectedMonth() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  checkEmptyDayInSelectedMonth(plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse());
+  checkEmptyDayInSelectedMonth(legacyHeaders().reverse());
+}
+
+function checkEmptyDayInSelectedMonth(headers) {
   const row = fields => headers.map(key => fields[key] || '');
   const header = (day, id) => row({ '日期／報到時間': new Date(2026, 8, day),
     '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: id.repeat(32) });
@@ -3107,9 +3142,11 @@ function testEmptyDayUsesOnlyTheSelectedMonth() {
     sheet.setValueAt(3, columns.NAME, '');
     assert.throws(insert, /只剩識別碼/);
     sheet.setValueAt(3, columns.NAME, '合成');
-    sheet.rows.push(row({ '姓名': '合成乙', CalendarEventId: 'synthetic' }));
-    assert.throws(insert, /CalendarEventId 重複/);
-    sheet.rows.pop();
+    if (columns.EVENT_ID) {
+      sheet.rows.push(row({ '姓名': '合成乙', CalendarEventId: 'synthetic' }));
+      assert.throws(insert, /CalendarEventId 重複/);
+      sheet.rows.pop();
+    }
     context.Utilities = { ...saved.Utilities, getUuid: () => 'c'.repeat(32) };
     assert.throws(insert, /新刀日識別碼重複/);
     context.Utilities = saved.Utilities;
@@ -3123,7 +3160,8 @@ function testEmptyDayUsesOnlyTheSelectedMonth() {
     assert.strictEqual(result.affectedRows.length, 0);
     assert.strictEqual(writes, 1);
     assert.strictEqual(sheet.valueAt(4, columns.HOSPITAL), '聯醫');
-    assert.strictEqual(sheet.valueAt(4, columns.EVENT_ID), '');
+    if (columns.EVENT_ID) assert.strictEqual(sheet.valueAt(4, columns.EVENT_ID), '');
+    assert.match(sheet.valueAt(4, columns.SYNC_ID), /^[a-f0-9]{32}$/);
     assert.strictEqual(sheet.valueAt(7, columns.SYNC_ID), 'c'.repeat(32));
   } finally {
     Object.assign(context, saved);
@@ -3131,7 +3169,7 @@ function testEmptyDayUsesOnlyTheSelectedMonth() {
 }
 
 function testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader() {
-  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const headers = legacyHeaders().reverse();
   const row = fields => headers.map(key => fields[key] || '');
   const day = (month, id) => row({ '日期／報到時間': new Date(2026, month - 1, 1),
     '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: id.repeat(32) });
@@ -3290,12 +3328,12 @@ function testIdentityScanDiagnosesExistingDuplicatesWithoutMigration() {
   second.setValueAt(2, column, 'a'.repeat(32));
   const before = JSON.stringify([first.rows, second.rows]);
   const result = call('scanScheduleIdentities_', makeFakeSpreadsheet([first, second]));
-  assert.ok(result.conflicts.some(value => value.includes('識別碼重複')));
+  assert.ok(result.conflicts.some(value => value.includes('識別碼重複') && value.includes('本機同步')));
   assert.strictEqual(JSON.stringify([first.rows, second.rows]), before);
 }
 
 function testSystemColumnsAreHiddenWithoutCreatingOrChangingProtections() {
-  const headers = plain(evaluate('CONFIG.HEADERS'));
+  const headers = legacyHeaders('FU');
   const sheet = new FakeSheet('FU', 907, [headers, ['SYN-1', '甲']]);
   const protection = prepareIdentitySheet(sheet);
   const columns = call('getRequiredFuColumns_', sheet);
@@ -3322,9 +3360,12 @@ function testAnnualArchiveOnlyHidesTechnicalColumnsAndPreservesProtections() {
   state.protections.push(owner);
   call('hideAnnualArchiveSystemColumns_', sheet);
   const info = call('getAnnualArchiveHeaderInfo_', sheet);
-  assert.deepStrictEqual(state.hidden, [info.eventColumn, info.syncColumn,
+  assert.strictEqual(info.eventColumn, undefined);
+  assert.deepStrictEqual(state.hidden, [info.syncColumn,
     info.sourceMonthColumn, info.rowTypeColumn].sort((left, right) => left - right));
   assert.deepStrictEqual(state.protections, [owner]);
+  sheet.setValueAt(7, info.syncColumn, 'a'.repeat(32));
+  assert.deepStrictEqual(plain(call('getAnnualArchiveEventIdLocations_', null, [sheet])), []);
   files.forEach(file => assert.strictEqual(/\.protect\s*\(|\.setWarningOnly\s*\(|\.getProtections\s*\(/.test(sourceByFile[file]), false));
 }
 
@@ -3396,7 +3437,7 @@ function testFormatRepairOnlyTouchesExistingSheetsWithoutAssigningIds() {
       assert.strictEqual(month.formulaAt(3, headers.length), '=1+1');
       assert.strictEqual(month.noteAt(3, headers.length), '人工註記');
       assert.ok(month.getConditionalFormatRules().length > 0, 'Existing month formatting is repaired');
-      assert.ok(protections.every(state => state.hidden.length === 2 && state.protections.length === 1 && !state.protections[0].warningOnly));
+      assert.ok(protections.every(state => state.hidden.length === 1 && state.protections.length === 1 && !state.protections[0].warningOnly));
     });
     assert.strictEqual(inserted, 0);
     assert.strictEqual(triggersCreated, 2);
@@ -3423,7 +3464,7 @@ const tests = [
   testEightDigitDateInputOnlyInFunctions,
   testIolListIsReadOnlyAndKeepsAllDateBlocks,
   testIolListReadsOnlyRequestedDateDisplayRows,
-  testOnlyCalendarEventIdIsCanonicalSystemField,
+  testOnlyScheduleSyncIdIsRequired,
   testCurrentMenuHasNoCompletedMigrationOrLegacyOutput,
   testMonthlySheetNameRecognition,
   testTimeNormalizationVariants,

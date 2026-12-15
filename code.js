@@ -9,7 +9,7 @@
  * - annual_archive.js：私人備份與永久年度封存
  */
 const CONFIG = {
-  "VERSION": "2026.12.15.2",
+  "VERSION": "2026.12.15.3",
   "SHEET_ALL": "All",
   "SHEET_FU": "FU",
   "LEGACY_SHEET_OP": "OP",
@@ -24,11 +24,9 @@ const CONFIG = {
     "DATE",
     "PLAN",
     "MEMO",
-    "EVENT_ID",
     "SYNC_ID"
   ],
   "SYSTEM_FIELD_KEYS": [
-    "EVENT_ID",
     "SYNC_ID"
   ],
   "FIELD_HEADERS": {
@@ -54,7 +52,6 @@ const CONFIG = {
     "日期",
     "Plan",
     "心得",
-    "CalendarEventId",
     "ScheduleSyncId"
   ],
   "MONTHLY_FIELD_KEYS": [
@@ -79,11 +76,9 @@ const CONFIG = {
     "ENERGY_TIME",
     "ENERGY_PERCENT",
     "REFRACTION",
-    "EVENT_ID",
     "SYNC_ID"
   ],
   "MONTHLY_SYSTEM_FIELD_KEYS": [
-    "EVENT_ID",
     "SYNC_ID"
   ],
   "MONTHLY_FIELD_HEADERS": {
@@ -134,7 +129,6 @@ const CONFIG = {
     "Energy Time",
     "Energy %",
     "屈光數據",
-    "CalendarEventId",
     "ScheduleSyncId"
   ],
   "HOSPITAL_OPTIONS": [
@@ -491,8 +485,8 @@ function isMonthlySheetName_(sheetName) {
 function showVersionInfo() {
   SpreadsheetApp.getUi().alert(
     `手術排程系統版本：${CONFIG.VERSION}\n` +
-      '系統欄：CalendarEventId、ScheduleSyncId\n' +
-      '日曆由指定監控主機同步；GAS 只處理刀表。'
+      '刀表使用 ScheduleSyncId，日曆事件識別碼由本機管理。\n' +
+      '複製整列後，本機會在能辨認原排程時為副本換發識別碼。'
   );
 }
 

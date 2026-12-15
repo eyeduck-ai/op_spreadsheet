@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .calendar import arrival, calendar_binding_compatible, calendar_day, headers, in_calendar_range, scan, schedule_in_calendar_range, schedule_requires_reconciliation
 from .contract import CONTRACT
+from .identity import EVENT_ID_ALIASES, EVENT_ID_HEADER, SYNC_ID_HEADER, plan_identity_setup
 from .schema import DAY_MARKER, HOSPITALS, canonical_header, full_date, monthly_row, sheet_headers
 
 
@@ -17,6 +18,41 @@ def fixture(name):
 
 def literal(value):
     return {"userEnteredValue": {"numberValue" if isinstance(value, (int, float)) else "stringValue": value}}
+
+
+def _verify_local_bindings():
+    """Exercise single-ID planning and dual-column compatibility in every consumer."""
+    def tab(name, sid, rows, start=0):
+        return {"properties": {"title": name, "sheetId": sid, "gridProperties": {
+                    "columnCount": len(rows[0]), "rowCount": 50}},
+                "rows": [[] for _ in range(start)] + [[literal(v) for v in row] for row in rows]}
+
+    month = tab("202611", 1, [
+        ["日期／報到時間", "醫院", "病歷號", "姓名"],
+        ["2026-11-12", "高榮", DAY_MARKER],
+        ["08:30", "", "00001", "合成甲"]])
+    fu = tab("FU", 0, [["病歷號", "姓名", "日期"], ["00002", "合成乙", "2026-11-13"]])
+    archive = tab("刀表封存_2025", 2, [["ArchiveRowType", "病歷號", "姓名"], ["PATIENT", "00003", "合成丙"]], 5)
+    setup = plan_identity_setup({"sheets": [month, fu, archive]})
+    book = setup["book"]
+    snapshot = scan(book)
+    if (setup["issues"] or snapshot["issues"] or len(snapshot["identities"]) != 4
+            or len(snapshot["archive_ids"]) != 1 or len(snapshot["patients"]) != 2
+            or any(p["event_id"] for p in snapshot["patients"]) or plan_identity_setup(book)["requests"]):
+        raise ValueError("Single-ID setup or repeated scan failed")
+    for sheet, expected in zip(book["sheets"], (4, 3, 3), strict=True):
+        _, cols = headers(sheet)
+        if (EVENT_ID_HEADER in cols or cols.get(SYNC_ID_HEADER) != expected
+                or not sheet["column_widths"][expected].get("hiddenByUser")):
+            raise ValueError("Unexpected technical column layout on a new tab")
+    for alias in EVENT_ID_ALIASES:
+        legacy = tab("FU", 0, [["病歷號", "姓名", "日期", alias], ["00002", "合成乙", "2026-11-13", "old-event"]])
+        mixed = plan_identity_setup({"sheets": [book["sheets"][0], legacy, book["sheets"][2]]})
+        checked = scan(mixed["book"])
+        if (mixed["issues"] or checked["issues"] or mixed["book"]["sheets"][0] != book["sheets"][0]
+                or [p["event_id"] for p in checked["patients"]] != ["", "old-event"]):
+            raise ValueError("Mixed single-ID and legacy binding setup lost an event or changed a UID")
+    return 4 + len(EVENT_ID_ALIASES)
 
 
 def verify(gas_repo=None, node="node"):
@@ -34,12 +70,16 @@ def verify(gas_repo=None, node="node"):
                                     capture_output=True, text=True, check=True)
             if json.loads(result.stdout) != expected:
                 raise ValueError(f"Candidate GAS export differs: {script}; review and update the contract cases")
-    count = 0
+    count = _verify_local_bindings()
     for index, case in enumerate(parsing["date_cases"]):
         if full_date(literal(case["input"])) != case["iso"]:
             raise ValueError(f"Date case {index} differs")
         count += 1
-    labels = formatting["monthly_headers"]
+    # The parsing fixtures include legacy events on malformed day headers
+    # even when newly created month templates only carry ScheduleSyncId.
+    labels = list(formatting["monthly_headers"])
+    if "CalendarEventId" not in labels:
+        labels.append("CalendarEventId")
     sheet = {"properties": {"title": "202610"}, "rows": [[literal(label) for label in labels]]}
     cols = sheet_headers(sheet)
     if headers(sheet)[1] != cols or set(HOSPITALS) != set(formatting["hospitals"]) or DAY_MARKER != formatting["header_marker"]:

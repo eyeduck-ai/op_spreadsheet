@@ -3,8 +3,9 @@ const assert = require('node:assert/strict'), fs = require('node:fs');
 const { call, evaluate, plain, context } = require('./smoke');
 const { execute, clone } = require('./native_book');
 
-function fixture(month, id, procedure, side, model) {
+function fixture(month, id, procedure, side, model, legacy = false) {
   const labels = [...plain(evaluate('CONFIG.MONTHLY_HEADERS')), '人工備註'];
+  if (legacy) labels.splice(labels.indexOf('ScheduleSyncId'), 0, 'CalendarEventId');
   const columns = Object.fromEntries(labels.map((label, index) => [label, index]));
   const literal = value => ({ userEnteredValue: { stringValue: value } });
   const day = Array.from({ length: labels.length }, () => ({}));
@@ -13,11 +14,12 @@ function fixture(month, id, procedure, side, model) {
   day[columns.ScheduleSyncId] = literal((id * 100 + 1).toString(16).padStart(32, '0'));
   const patient = Array.from({ length: labels.length }, () => ({}));
   for (const [key, value] of Object.entries({ '病歷號': `TEST${id}`, '姓名': '合成病人', '側別': side, '術式': procedure, IOL: model, Plan: '保留 +20.0',
-    ScheduleSyncId: (id * 100 + 2).toString(16).padStart(32, '0'), CalendarEventId: `synthetic-event-${id}` })) patient[columns[key]] = literal(value);
+    ScheduleSyncId: (id * 100 + 2).toString(16).padStart(32, '0') })) patient[columns[key]] = literal(value);
+  if (legacy) patient[columns.CalendarEventId] = literal(`synthetic-event-${id}`);
   patient[columns['人工備註']] = { ...literal('人工富文字'), note: '完整保留註記', textFormatRuns: [{ startIndex: 0, format: { italic: true } }] };
   const cancelled = clone(patient); cancelled[columns['病歷號']] = { ...literal(`CANCEL${id}`), effectiveFormat: { textFormat: { strikethrough: true } } };
   cancelled[columns.ScheduleSyncId] = literal((id * 100 + 3).toString(16).padStart(32, '0'));
-  cancelled[columns.CalendarEventId] = literal(`synthetic-cancel-${id}`);
+  if (legacy) cancelled[columns.CalendarEventId] = literal(`synthetic-cancel-${id}`);
   return { properties: { sheetId: id, title: month, gridProperties: { rowCount: 100, columnCount: labels.length, frozenRowCount: 1 } },
     rows: [labels.map(literal), day, patient, cancelled],
     column_widths: labels.map(() => ({ pixelSize: 110 })), row_metadata: [{ pixelSize: 35 }, {}, { pixelSize: 57, hiddenByUser: true }],
@@ -26,11 +28,12 @@ function fixture(month, id, procedure, side, model) {
 }
 function archiveContract() {
   let random = 1; context.Math = Object.create(Math); context.Math.random = () => (random++ % 1000) / 1000;
-  let book = { properties: { timeZone: 'Asia/Taipei' }, developerMetadata: [], sheets: [fixture('202609', 101, 'LenSx-Phaco-IOL', 'OU', 'SN60WF'), fixture('202606', 102, 'VT+MP', 'OD', '')] };
+  let book = { properties: { timeZone: 'Asia/Taipei' }, developerMetadata: [], sheets: [fixture('202609', 101, 'LenSx-Phaco-IOL', 'OU', 'SN60WF'), fixture('202606', 102, 'VT+MP', 'OD', '', true)] };
   const before = clone(book), first = plain(call('planNativeArchive_', book, ['202609'], '202610', 'GAS-SEPTEMBER'));
   book = execute(book, first.requests); assert.equal(call('verifyNativeArchive_', first, book, false), true);
   book = execute(book, [{ deleteSheet: { sheetId: 101 } }]); assert.equal(call('verifyNativeArchive_', first, book, true), true);
   const afterSeptember = clone(book), annual = book.sheets.find(sheet => sheet.properties.title === '刀表封存_2026'), annualId = annual.properties.sheetId;
+  assert.equal(call('nativeArchiveStructure_', annual).cols.CalendarEventId, undefined);
   const second = plain(call('planNativeArchive_', book, ['202606'], '202610', 'GAS-JUNE'));
   assert.equal(second.summary.months[0].backfill, true);
   book = execute(book, second.requests); assert.equal(call('verifyNativeArchive_', second, book, false), true);
@@ -39,6 +42,10 @@ function archiveContract() {
   assert.equal(book.sheets[0].properties.sheetId, annualId);
   const info = plain(call('nativeArchiveStructure_', book.sheets[0]));
   assert.deepEqual(info.months, ['202606', '202609']);
+  assert.equal(book.sheets[0].column_widths[info.cols.CalendarEventId].hiddenByUser, true);
+  assert.deepEqual(book.sheets[0].rows.slice(6).map(row =>
+    row[info.cols.CalendarEventId]?.userEnteredValue?.stringValue).filter(Boolean),
+    ['synthetic-event-102', 'synthetic-cancel-102']);
   const cancelled = book.sheets[0].rows.find(row => (row[info.cols['病歷號']]?.userEnteredValue?.stringValue || '').startsWith('CANCEL101'));
   assert.equal(cancelled[info.cols['病歷號']].userEnteredFormat.textFormat.strikethrough, true);
   assert.ok(book.sheets[0].rows.some(row => row[info.cols['人工備註']]?.textFormatRuns?.length));

@@ -338,7 +338,9 @@ function planNativeArchive_(original, selected, currentMonth, operationId) {
       }
     });
     ['CalendarEventId', 'ScheduleSyncId', 'ArchiveSourceMonth', 'ArchiveRowType'].forEach(label => {
-      const col = cols[label]; target.column_widths[col].hiddenByUser = true;
+      const col = cols[label];
+      if (col === undefined) return;  // CalendarEventId only exists on legacy sources.
+      target.column_widths[col].hiddenByUser = true;
       requests.push({ updateDimensionProperties: { range: { sheetId: target.properties.sheetId, dimension: 'COLUMNS', startIndex: col, endIndex: col + 1 }, properties: { hiddenByUser: true }, fields: 'hiddenByUser' } });
     });
     targets[title] = nativeClone_(target); summaries.push({ month, target: title, patients, blocks, copied_rows: rows.length, backfill, migrated_existing_format: migrated });

@@ -44,7 +44,9 @@ function sheetContract() {
       const ref = label => '$' + call('columnToLetter_', headers.indexOf(label) + 1) + '2';
       assert.deepStrictEqual(warning, {
         formula: `=AND(LEN(TRIM(${ref('病歷號')}&""))=0,LEN(TRIM(${ref('姓名')}&""))=0,` +
-          `OR(LEN(TRIM(${ref('CalendarEventId')}&""))>0,LEN(TRIM(${ref('ScheduleSyncId')}&""))>0),` +
+          (headers.includes('CalendarEventId')
+            ? `OR(LEN(TRIM(${ref('CalendarEventId')}&""))>0,LEN(TRIM(${ref('ScheduleSyncId')}&""))>0),`
+            : `LEN(TRIM(${ref('ScheduleSyncId')}&""))>0,`) +
           'N("SURGERY_SYSTEM_CF_ORPHAN_ID")=0)',
         color: 'FF8099', ranges: [[0, sheet.getMaxColumns()]], bold: false
       });
@@ -55,6 +57,8 @@ function sheetContract() {
   const reordered = ['ScheduleSyncId', '人工備註', ...config.MONTHLY_HEADERS.filter(value =>
     value !== 'ScheduleSyncId' && value !== 'CalendarEventId'), 'CalendarEventId'];
   rulesFor(config.HEADERS, 'Fu');
+  rulesFor(['CalendarEventId', ...config.HEADERS], 'Fu');
+  rulesFor(reordered.slice(0, -1));
   rulesFor([...config.HEADERS].reverse().concat('人工備註'), 'Fu');
   const months = ['202402', '202608', '202609', '202610', '202611', '202701'];
   const standardSheet = new FakeSheet('202610', 1, [config.MONTHLY_HEADERS]);
