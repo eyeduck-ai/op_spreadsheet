@@ -915,7 +915,7 @@ function scanMonthlyBlocksFromValues_(
 
 function scanMonthlyBlocks_(sheet, columns, dataWidth) {
   const cols = columns || getRequiredMonthlyColumns_(sheet);
-  const lastColumn = Number(dataWidth) || Math.max(sheet.getLastColumn(), getLastHeaderColumn_(sheet), ...Object.values(cols));
+  const lastColumn = Number(dataWidth) || Math.max(sheet.getLastColumn(), ...Object.values(cols));
   const lastRow = Math.max(sheet.getLastRow(), 1);
   const values = lastRow > 1
     ? sheet.getRange(2, 1, lastRow - 1, lastColumn).getValues()
@@ -1024,7 +1024,7 @@ function applyColumnWidths_(sheet, columns, widthMap) {
     }
   });
   const headers = getSheetHeaderValues_(sheet);
-  const lastHeaderColumn = getLastHeaderColumn_(sheet);
+  const lastHeaderColumn = getLastHeaderColumnFromValues_(headers);
   const internalBlankColumns = [];
   for (let column = 1; column <= lastHeaderColumn; column++) {
     if (toCellText_(headers[column - 1])) continue;
@@ -1136,15 +1136,24 @@ function ensureMonthlyHeaderPresentation_(sheet, row, columns, rowValues) {
   };
 }
 
-function applyColumnRangeFormat_(sheet, column, options) {
-  if (!column) return;
-  const range = sheet.getRange(1, column, sheet.getMaxRows(), 1);
-  range
+function applyManagedColumnFormats_(sheet, columns, keys, wrapKeys) {
+  // Group by property, only across named managed columns. A single rectangle
+  // would also restyle custom fields and the intentional blank separator.
+  const lastRow = sheet.getMaxRows();
+  const addresses = (fields, start) => fields.filter(key => columns[key]).map(key => {
+    const letter = columnToLetter_(columns[key]);
+    return `${letter}${start}:${letter}${lastRow}`;
+  });
+  const managed = addresses(keys, 1);
+  if (!managed.length) return;
+  sheet.getRangeList(managed)
     .setFontFamily(MANAGED_FONT_FAMILY)
     .setFontSize(MANAGED_FONT_SIZE)
     .setHorizontalAlignment('left')
     .setVerticalAlignment('top');
-  if (options && options.wrap) range.setWrap(true);
+  const wrapped = addresses(keys.filter(key => wrapKeys.includes(key)), 1);
+  if (wrapped.length) sheet.getRangeList(wrapped).setWrap(true);
+  if (lastRow > 1) sheet.getRangeList(addresses(keys, 2)).setBackground('#FFFFFF');
 }
 
 function applyMonthlyTextNumberFormats_(
@@ -1411,15 +1420,7 @@ function applyFuFormatting_(sheet, options) {
   const columns = ensureManagedHeaders_(sheet, 'FU');
   const lastColumn = Math.max(getLastHeaderColumn_(sheet), ...Object.values(columns));
   applyHeaderFormat_(sheet, lastColumn);
-  CONFIG.FIELD_KEYS.forEach(key => {
-    applyColumnRangeFormat_(sheet, columns[key], {
-      wrap: FU_WRAP_KEYS.indexOf(key) !== -1
-    });
-    if (sheet.getMaxRows() > 1) {
-      sheet.getRange(2, columns[key], sheet.getMaxRows() - 1, 1)
-        .setBackground('#FFFFFF');
-    }
-  });
+  applyManagedColumnFormats_(sheet, columns, CONFIG.FIELD_KEYS, FU_WRAP_KEYS);
   sheet.getRange(2, columns.DATE, Math.max(1, sheet.getMaxRows() - 1), 1)
     .setNumberFormat('yyyy/m/d');
   sheet.getRange(2, columns.TAG, Math.max(1, sheet.getMaxRows() - 1), 1)
@@ -1443,15 +1444,7 @@ function applyMonthlyFormatting_(sheet, options) {
   );
   const lastColumn = Math.max(getLastHeaderColumn_(sheet), ...Object.values(columns));
   applyHeaderFormat_(sheet, lastColumn);
-  CONFIG.MONTHLY_FIELD_KEYS.forEach(key => {
-    applyColumnRangeFormat_(sheet, columns[key], {
-      wrap: MONTHLY_WRAP_KEYS.indexOf(key) !== -1
-    });
-    if (sheet.getMaxRows() > 1) {
-      sheet.getRange(2, columns[key], sheet.getMaxRows() - 1, 1)
-        .setBackground('#FFFFFF');
-    }
-  });
+  applyManagedColumnFormats_(sheet, columns, CONFIG.MONTHLY_FIELD_KEYS, MONTHLY_WRAP_KEYS);
   const dataRowCount = Math.max(1, sheet.getMaxRows() - 1);
   sheet.getRange(2, columns.TIME, dataRowCount, 1).setNumberFormat('@');
   if (settings.initializeTextInputs) {
@@ -1489,7 +1482,7 @@ function applyMonthlyFormatting_(sheet, options) {
   return { columns, lastColumn, widths, diagnosisSummary };
 }
 
-function applyManagedRowFormat_(sheet, row, kind, columns) {
+function applyManagedRowFormat_(sheet, row, kind, columns, options) {
   if (row < 2) return;
   const isFu = kind === 'FU';
   const cols = columns || (
@@ -1520,6 +1513,10 @@ function applyManagedRowFormat_(sheet, row, kind, columns) {
   if (isFu) {
     sheet.getRange(row, cols.TAG)
       .setDataValidation(buildListValidation_(CONFIG.FU_TAG_OPTIONS, true));
+  } else if (options && options.dayHeader) {
+    // Header presentation applies the day validation and date format next.
+    // Never apply patient-only dropdowns or plain-text time to a new date.
+    applyMonthlyTextNumberFormats_(sheet, cols, row, 1);
   } else {
     sheet.getRange(row, cols.HOSPITAL)
       .setDataValidation(buildListValidation_(CONFIG.HOSPITAL_OPTIONS, false));
@@ -1913,20 +1910,30 @@ function appendMonthlyBlock_(sheet, date, hospital, columns, options) {
   const lastBlock = currentScan.blocks.length
     ? currentScan.blocks[currentScan.blocks.length - 1]
     : null;
+  const liveLastRow = sheet.getLastRow();
   const lastPatientRow = lastBlock && lastBlock.patientRows.length
     ? Math.max(...lastBlock.patientRows.map(item => item.row))
-    : lastBlock
-      ? lastBlock.row
-      : Math.max(1, sheet.getLastRow());
-  const row = lastBlock
-    ? lastPatientRow + MONTHLY_TEMPLATE_BLANK_ROWS + 1
-    : Math.max(2, sheet.getLastRow() + 1);
+    : lastBlock ? lastBlock.row : Math.max(1, liveLastRow);
+  const row = lastPatientRow + (lastBlock ? MONTHLY_TEMPLATE_BLANK_ROWS : 0) + 1;
   const requiredRows = row + MONTHLY_TEMPLATE_BLANK_ROWS;
-  if (requiredRows > sheet.getMaxRows()) {
-    sheet.insertRowsAfter(
-      sheet.getMaxRows(),
-      requiredRows - sheet.getMaxRows()
-    );
+  const maxRows = sheet.getMaxRows();
+  // The values-only scan cannot see a formula returning "" or a manual note.
+  // Check just the existing footprint of the prospective day and its input
+  // rows, including unnamed tail columns, before expanding the grid or writing.
+  if (row <= maxRows) {
+    const end = Math.min(maxRows, requiredRows);
+    const occupied = () => {
+      const range = sheet.getRange(row, 1, end - row + 1, sheet.getMaxColumns());
+      return range.isPartOfMerge() || [range.getValues(), range.getFormulas(), range.getNotes()]
+        .some(matrix => matrix.some(line => line.some(value => value !== '' && value !== null)));
+    };
+    if (liveLastRow >= row || (!settings.newTemplate && occupied())) {
+      throw new Error(`${sheet.getName()} 第 ${row} 列起仍有資料、公式、註記或合併儲存格，` +
+        `未寫入 ${dateKey}／${normalizedHospital} 刀日。請先核對原資料及已建立的刀日。`);
+    }
+  }
+  if (requiredRows > maxRows) {
+    sheet.insertRowsAfter(maxRows, requiredRows - maxRows);
   }
   sheet.getRange(row, cols.TIME)
     .setValue(date)
@@ -1934,7 +1941,7 @@ function appendMonthlyBlock_(sheet, date, hospital, columns, options) {
   sheet.getRange(row, cols.HOSPITAL).setValue(normalizedHospital);
   sheet.getRange(row, cols.CHART_NO).setValue(MONTHLY_DATE_HEADER_MARKER);
   if (cols.SYNC_ID) sheet.getRange(row, cols.SYNC_ID).setValue(newScheduleSyncId_());
-  applyManagedRowFormat_(sheet, row, 'MONTHLY', cols);
+  applyManagedRowFormat_(sheet, row, 'MONTHLY', cols, { dayHeader: true });
   ensureMonthlyHeaderPresentation_(sheet, row, cols);
   const blankRows = Array.from(
     { length: MONTHLY_TEMPLATE_BLANK_ROWS },
@@ -1952,7 +1959,7 @@ function appendMonthlyBlock_(sheet, date, hospital, columns, options) {
   };
 }
 
-function ensureDefaultMonthlyBlocks_(sheet, columns) {
+function ensureDefaultMonthlyBlocks_(sheet, columns, newlyCreated) {
   const monthName = sheet.getName();
   const dates = getDefaultMonthlyDates_(monthName);
   const scan = scanMonthlyBlocks_(sheet, columns);
@@ -1969,7 +1976,7 @@ function ensureDefaultMonthlyBlocks_(sheet, columns) {
         date,
         HOSPITAL_KAOH,
         columns,
-        { skipExistingCheck: true, scan }
+        { skipExistingCheck: true, scan, newTemplate: newlyCreated === true && scan.lastRow === 1 }
       );
       scan.blocks.push(block);
       existingKeys[blockKey] = true;
@@ -2603,7 +2610,7 @@ function insertPatientAtBlockEnd_(
     : currentBlock.row;
   const targetRow = lastPatientRow + 1;
   let nextHeaderRow = nextBlock ? nextBlock.row : 0;
-  const lastColumn = Math.max(sheet.getLastColumn(), getLastHeaderColumn_(sheet), ...Object.values(columns));
+  const lastColumn = Math.max(sheet.getLastColumn(), ...Object.values(columns));
   const targetRange = targetRow <= sheet.getMaxRows()
     ? sheet.getRange(targetRow, 1, 1, lastColumn) : null;
   // Reuse only a truly empty row inside this block. Empty-display formulas and

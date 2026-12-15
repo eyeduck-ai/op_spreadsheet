@@ -9,7 +9,7 @@
  * - annual_archive.js：私人備份與永久年度封存
  */
 const CONFIG = {
-  "VERSION": "2026.12.15",
+  "VERSION": "2026.12.15.2",
   "SHEET_ALL": "All",
   "SHEET_FU": "FU",
   "LEGACY_SHEET_OP": "OP",
@@ -418,20 +418,12 @@ function withSheetOperationLock_(callback, archiveOwner) {
   }
 }
 
-function deleteTriggersByHandler_(handlerName) {
-  let count = 0;
-  ScriptApp.getProjectTriggers().forEach(trigger => {
-    if (trigger.getHandlerFunction() === handlerName) {
-      ScriptApp.deleteTrigger(trigger);
-      count++;
-    }
-  });
-  return count;
-}
-
 function repairScheduleEditTrigger_() {
   const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  ['processScheduleEdit'].concat(RETIRED_TRIGGER_HANDLERS).forEach(deleteTriggersByHandler_);
+  const managed = new Set(['processScheduleEdit', ...RETIRED_TRIGGER_HANDLERS]);
+  ScriptApp.getProjectTriggers().forEach(trigger => {
+    if (managed.has(trigger.getHandlerFunction())) ScriptApp.deleteTrigger(trigger);
+  });
   ScriptApp.newTrigger('processScheduleEdit').forSpreadsheet(spreadsheet).onEdit().create();
   return { ok: true, onEdit: 'processScheduleEdit' };
 }
