@@ -406,8 +406,7 @@ function missingHeaderInstructions_(keys) {
   ].filter(Boolean).join('');
 }
 
-function getRequiredFuColumns_(sheet) {
-  const info = getFuColumnInfo_(sheet);
+function getRequiredFuColumns_(sheet, info = getFuColumnInfo_(sheet)) {
   assertUniqueHeaders_(info, 'FU ');
   if (info.missingKeys.length) {
     throw new Error(
@@ -419,8 +418,7 @@ function getRequiredFuColumns_(sheet) {
   return info.columns;
 }
 
-function getRequiredMonthlyColumns_(sheet) {
-  const info = getMonthlyColumnInfo_(sheet);
+function getRequiredMonthlyColumns_(sheet, info = getMonthlyColumnInfo_(sheet)) {
   assertUniqueHeaders_(info, '月份刀表 ');
   if (info.missingKeys.length) {
     throw new Error(
@@ -1073,12 +1071,9 @@ function needsMonthlyHeaderPresentation_(rowValues, columns) {
 }
 
 function ensureMonthlyHeaderPresentation_(sheet, row, columns, rowValues) {
-  const lastColumn = Math.max(
-    getLastHeaderColumn_(sheet),
-    ...Object.values(columns)
-  );
-  const values = rowValues || sheet.getRange(row, 1, 1, lastColumn)
-    .getValues()[0];
+  const values = rowValues || sheet.getRange(
+    row, 1, 1, Math.max(getLastHeaderColumn_(sheet), ...Object.values(columns))
+  ).getValues()[0];
   const classification = classifyMonthlyRowValues_(values, columns);
   const markerCell = sheet.getRange(row, columns.CHART_NO);
   if (classification.type !== MONTHLY_ROW_TYPES.DATE_HEADER) {
@@ -1094,22 +1089,18 @@ function ensureMonthlyHeaderPresentation_(sheet, row, columns, rowValues) {
   }
 
   const dateCell = sheet.getRange(row, columns.TIME);
-  const dateFormula = typeof dateCell.getFormula === 'function'
-    ? toCellText_(dateCell.getFormula())
-    : '';
-  const dateValue = dateCell.getValue();
-  const currentDate = parseFullDate_(dateValue);
-  if (
-    !dateFormula &&
-    currentDate &&
-    currentDate.getTime() === classification.date.getTime() &&
-    !(
-      dateValue instanceof Date &&
-      !isNaN(dateValue.getTime())
-    )
-  ) {
-    // A caller's snapshot must not restore a date the user has since cleared/changed.
-    dateCell.setValue(classification.date);
+  // Native dates need formatting only. Recheck the live cell before converting
+  // a literal so a stale snapshot cannot restore a cleared or changed date.
+  if (!(getRowFieldValue_(values, columns, 'TIME') instanceof Date)) {
+    const dateFormula = typeof dateCell.getFormula === 'function'
+      ? toCellText_(dateCell.getFormula())
+      : '';
+    const dateValue = dateCell.getValue();
+    const currentDate = parseFullDate_(dateValue);
+    if (!dateFormula && !(dateValue instanceof Date) && currentDate &&
+        currentDate.getTime() === classification.date.getTime()) {
+      dateCell.setValue(classification.date);
+    }
   }
   dateCell.setNumberFormat('yyyy/m/d ddd');
   const hospitalCell = sheet.getRange(row, columns.HOSPITAL);
@@ -1784,12 +1775,7 @@ function repairMonthlyFormatting_(spreadsheet) {
 
 function normalizeEditedTimes_(event, sheet, kind, columns) {
   const range = event.range;
-  if (!columns.TIME) {
-    return { normalized: 0, errors: 0, headers: [] };
-  }
-  const startColumn = range.getColumn();
-  const endColumn = startColumn + range.getNumColumns() - 1;
-  if (columns.TIME < startColumn || columns.TIME > endColumn) {
+  if (!isEditTouchingColumns_(range, columns, ['TIME'])) {
     return { normalized: 0, errors: 0, headers: [] };
   }
   let normalized = 0;
@@ -1799,10 +1785,7 @@ function normalizeEditedTimes_(event, sheet, kind, columns) {
   const lastRow = range.getRow() + range.getNumRows() - 1;
   const rowCount = Math.max(0, lastRow - firstRow + 1);
   if (!rowCount) return { normalized, errors, headers };
-  const lastColumn = Math.max(
-    getLastHeaderColumn_(sheet),
-    ...Object.values(columns)
-  );
+  const lastColumn = Math.max(...Object.values(columns));
   const rowValues = sheet.getRange(
     firstRow,
     1,
@@ -1826,9 +1809,10 @@ function normalizeEditedTimes_(event, sheet, kind, columns) {
     const value = getRowFieldValue_(values, columns, 'TIME');
     if (kind === 'MONTHLY') {
       const classification = classifyMonthlyRowValues_(values, columns);
-      if (classification.type === MONTHLY_ROW_TYPES.DATE_HEADER) {
+      if (classification.type === MONTHLY_ROW_TYPES.DATE_HEADER ||
+          classification.type === MONTHLY_ROW_TYPES.HYBRID_CONFLICT) {
         ensureMonthlyHeaderPresentation_(sheet, row, columns, values);
-        headers.push(row);
+        if (classification.type === MONTHLY_ROW_TYPES.DATE_HEADER) headers.push(row);
         const cleared = buildSystemNoteText_(
           originalNotes[index][0],
           TIME_ERROR_NOTE_PREFIX,
@@ -1839,22 +1823,6 @@ function normalizeEditedTimes_(event, sheet, kind, columns) {
           notesChanged = true;
         }
         return;
-      }
-      if (classification.type === MONTHLY_ROW_TYPES.HYBRID_CONFLICT) {
-        const cleared = buildSystemNoteText_(originalNotes[index][0], TIME_ERROR_NOTE_PREFIX, '');
-        if (cleared !== originalNotes[index][0]) {
-          updatedNotes[index][0] = cleared;
-          notesChanged = true;
-        }
-        setSystemNote_(
-          sheet.getRange(row, columns.CHART_NO),
-          MONTHLY_STRUCTURE_NOTE_PREFIX,
-          '刀日日期、院區或標記不完整，或混入 CalendarEventId；既有內容與公式保留，請人工核對。'
-        );
-        return;
-      }
-      if (needsMonthlyHeaderPresentation_(values, columns)) {
-        ensureMonthlyHeaderPresentation_(sheet, row, columns, values);
       }
     }
 

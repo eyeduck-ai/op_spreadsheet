@@ -124,9 +124,56 @@ function templateChecks() {
   } finally { Object.assign(context, saved); rangePrototype.copyTo = savedCopy; }
 }
 
+function editReadChecks() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse().concat('人工尾欄');
+  const row = values => headers.map(header => values[header] ?? '');
+  const sheet = new FakeSheet('202609', 14, [headers,
+    row({ '日期／報到時間': new Date(2026, 8, 10), '醫院': '高榮', '病歷號': '◆ 刀日' }),
+    row({ '日期／報到時間': '830', '人工尾欄': '保留' }),
+    row({ '日期／報到時間': '0930' }),
+    row({ '日期／報到時間': '', '醫院': '聯醫', '病歷號': '◆ 刀日' })]);
+  const columns = call('getRequiredMonthlyColumns_', sheet);
+  sheet.setFormulaAt(4, columns.TIME, '=TEXT(TIME(9,30,0),"hhmm")');
+  sheet.setNoteAt(5, columns.CHART_NO, '人工註記');
+  const reads = [], formatted = [];
+  const getRange = sheet.getRange.bind(sheet);
+  sheet.getRange = (...args) => {
+    const range = getRange(...args);
+    const read = range.getValues.bind(range);
+    range.getValues = () => {
+      reads.push([range.getRow(), range.getNumRows()]);
+      return read();
+    };
+    const format = range.setNumberFormat.bind(range);
+    range.setNumberFormat = pattern => {
+      if (pattern === 'yyyy/m/d ddd') formatted.push(range.getRow());
+      return format(pattern);
+    };
+    return range;
+  };
+
+  // One field map and one read of the edited rows, including mixed header pastes.
+  call('processScheduleEdit', { range: sheet.getRange(2, 1, 4, headers.length) });
+  assert.deepStrictEqual(reads, [[1, 1], [2, 4]]);
+  assert.deepStrictEqual(formatted, [2]);
+  assert.strictEqual(sheet.valueAt(3, columns.TIME), '08:30');
+  assert.strictEqual(sheet.valueAt(3, headers.length), '保留');
+  assert.strictEqual(sheet.formulaAt(4, columns.TIME), '=TEXT(TIME(9,30,0),"hhmm")');
+  assert.match(sheet.noteAt(5, columns.CHART_NO), /人工註記[\s\S]*不完整/);
+  assert.strictEqual(sheet.valueAt(5, columns.TIME), '');
+
+  for (const key of ['TIME', 'HOSPITAL', 'CHART_NO']) {
+    reads.length = formatted.length = 0;
+    call('processScheduleEdit', { range: sheet.getRange(2, columns[key]) });
+    assert.deepStrictEqual(reads, [[1, 1], [2, 1]]);
+    assert.deepStrictEqual(formatted, [2]);
+  }
+}
+
 module.exports = { parserContract };
 if (require.main === module) {
   templateChecks();
+  editReadChecks();
   const file = path.join(__dirname, 'fixtures/schema_parsing.json'), actual = parserContract();
   if (process.argv.includes('--record')) fs.writeFileSync(file, JSON.stringify(actual, null, 2) + '\n');
   else assert.deepStrictEqual(actual, JSON.parse(fs.readFileSync(file, 'utf8')));
