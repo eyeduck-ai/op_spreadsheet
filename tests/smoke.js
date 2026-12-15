@@ -152,6 +152,10 @@ class FakeRange {
     this.numColumns = numColumns;
   }
 
+  isPartOfMerge() {
+    return false;
+  }
+
   getValues() {
     const result = [];
     for (let rowOffset = 0; rowOffset < this.numRows; rowOffset++) {
@@ -461,6 +465,7 @@ class FakeSheet {
   getRangeList(addresses) {
     this.calls.rangeLists.push(addresses.slice());
     const chain = {
+      setBackground: () => chain,
       setFontFamily: () => chain,
       setFontSize: () => chain,
       setFontWeight: () => chain,
@@ -691,7 +696,7 @@ function testIolListReadsOnlyRequestedDateDisplayRows() {
 }
 
 function testVersionAndModuleSplit() {
-  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.12.15');
+  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.12.15.2');
   assert.strictEqual(evaluate('typeof processRowChange'), 'function');
   assert.strictEqual(evaluate('typeof processCalendarStructureChange'), 'function');
   assert.strictEqual(evaluate('typeof createMonthlySurgerySheet'), 'function');
@@ -1132,6 +1137,59 @@ function testMonthCreationSerializesDayAppendsAfterPrompt() {
   });
 }
 
+
+function testAppendDayPreservesOccupiedTemplateAndHiddenIds() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const day = headers.map(key => ({ '日期／報到時間': new Date(2026, 10, 1),
+    '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: 'a'.repeat(32) })[key] || '');
+  const blankRows = evaluate('MONTHLY_TEMPLATE_BLANK_ROWS');
+  const target = 2 + blankRows + 1;
+  for (const scenario of ['hidden', 'pending', 'note', 'formula', 'zero', 'merge', 'later']) {
+    const sheet = new FakeSheet('202611', 711, [headers, day]);
+    const columns = call('getRequiredMonthlyColumns_', sheet);
+    const scan = call('scanMonthlyBlocks_', sheet, columns);
+    const width = headers.length + 3;
+    sheet.getMaxColumns = () => width;
+    sheet.getMaxRows = () => target + 2;
+    sheet.insertRowsAfter = () => { throw new Error('Grid must stay untouched on conflict'); };
+    if (scenario === 'hidden') sheet.setValueAt(target, columns.SYNC_ID, 'b'.repeat(32));
+    if (scenario === 'pending') sheet.setValueAt(target, columns.NAME, '預留');
+    if (scenario === 'note') sheet.setNoteAt(target + 2, width, '人工註記');
+    if (scenario === 'formula') sheet.setFormulaAt(target, columns.TIME, '=""');
+    if (scenario === 'zero') sheet.setValueAt(target, columns.CHART_NO, 0);
+    if (scenario === 'later') sheet.setValueAt(target + 1, columns.EVENT_ID, 'event');
+    const original = sheet.getRange.bind(sheet);
+    sheet.getRange = (...args) => {
+      assert.deepStrictEqual(args, [target, 1, 3, width]);
+      const range = original(...args);
+      if (scenario === 'merge') range.isPartOfMerge = () => true;
+      return range;
+    };
+    const snapshot = () => JSON.stringify([sheet.rows, sheet.formulas, sheet.notes, sheet.validations]);
+    const before = snapshot();
+    assert.throws(() => call('appendMonthlyBlock_', sheet, new Date(2026, 10, 2), '聯醫',
+      columns, { scan }), /202611 第 8 列.*未寫入 2026-11-02／聯醫/);
+    assert.strictEqual(snapshot(), before);
+    assert.strictEqual(sheet.calls.setValues, 0);
+  }
+}
+
+function testOnlyNewTemplatesSkipSlotInspection() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS'));
+  for (const created of [true, false]) {
+    const sheet = new FakeSheet('202611', 712, [headers]);
+    const columns = call('getRequiredMonthlyColumns_', sheet);
+    if (!created) sheet.setNoteAt(2, columns.CHART_NO, '人工註記');
+    if (created) {
+      assert.strictEqual(call('ensureDefaultMonthlyBlocks_', sheet, columns, true), 4);
+      assert.strictEqual(sheet.calls.getNotes, 0);
+    } else {
+      assert.throws(() => call('ensureDefaultMonthlyBlocks_', sheet, columns, false), /第 2 列.*註記/);
+      assert.strictEqual(sheet.noteAt(2, columns.CHART_NO), '人工註記');
+      assert.strictEqual(sheet.calls.setValues, 0);
+    }
+  }
+}
 
 function testUnifiedSortRoutesWithoutChangingSortImplementations() {
   const oldFu = context.sortFuByDate;
@@ -2329,6 +2387,80 @@ function testExplicitColumnWidthsPreserveCustomColumns() {
   );
 }
 
+function testBulkFormattingOnlyTargetsManagedColumnsInThreeRangeLists() {
+  for (const monthly of [true, false]) {
+    const prefix = monthly ? 'MONTHLY_' : '';
+    const headers = plain(evaluate(`CONFIG.${prefix}HEADERS`)).reverse();
+    headers.splice(1, 0, '自訂欄甲', '自訂欄乙', '自訂欄丙');
+    const sheet = new FakeSheet(monthly ? '202609' : 'FU', 710, [headers]);
+    const fields = plain(evaluate(`CONFIG.${prefix}FIELD_KEYS`));
+    const wrapped = plain(evaluate(monthly ? 'MONTHLY_WRAP_KEYS' : 'FU_WRAP_KEYS'));
+    const columns = call(monthly ? 'getRequiredMonthlyColumns_' : 'getRequiredFuColumns_', sheet);
+    const calls = [];
+    sheet.getRangeList = ranges => {
+      const group = calls.length;
+      calls.push({ ranges: Array.from(ranges), operations: [] });
+      const chain = {};
+      ['setFontFamily', 'setFontSize', 'setHorizontalAlignment', 'setVerticalAlignment',
+        'setWrap', 'setBackground'].forEach(method => {
+        chain[method] = arg => { calls[group].operations.push([method, arg]); return chain; };
+      });
+      return chain;
+    };
+    sheet.getRange = () => { throw new Error('Must not format columns individually'); };
+    const expected = (keys, first) => keys.map(key => {
+      const letter = call('columnToLetter_', columns[key]);
+      return `${letter}${first}:${letter}100`;
+    });
+    call('applyManagedColumnFormats_', sheet, columns, fields, wrapped);
+    assert.deepStrictEqual(calls, [
+      { ranges: expected(fields, 1),
+        operations: [['setFontFamily', evaluate('MANAGED_FONT_FAMILY')], ['setFontSize', evaluate('MANAGED_FONT_SIZE')],
+          ['setHorizontalAlignment', 'left'], ['setVerticalAlignment', 'top']] },
+      { ranges: expected(fields.filter(key => wrapped.includes(key)), 1), operations: [['setWrap', true]] },
+      { ranges: expected(fields, 2), operations: [['setBackground', '#FFFFFF']] }
+    ]);
+  }
+}
+
+function testScanRetainsUnlabelledTailWithoutReadingHeadersAgain() {
+  const { sheet, columns } = makeMonthlyReorderFixture();
+  const tail = sheet.getLastColumn() + 2;
+  sheet.setValueAt(5, tail, '人工資料');
+  const reads = sheet.calls.getRange;
+  const scan = call('scanMonthlyBlocks_', sheet, columns);
+  assert.strictEqual(sheet.calls.getRange - reads, 1);
+  assert.strictEqual(scan.rowValuesByRow[5][tail - 1], '人工資料');
+  assert.strictEqual(scan.lastColumn, tail);
+}
+
+function testDayHeadersSkipPatientValidationAndTextTime() {
+  const { sheet, columns } = makeMonthlyReorderFixture();
+  const setCalls = [], formats = [];
+  const original = sheet.getRange.bind(sheet);
+  sheet.getRange = (...args) => {
+    const range = original(...args);
+    const set = range.setDataValidation.bind(range);
+    range.setDataValidation = value => { setCalls.push(args[1]); return set(value); };
+    range.setNumberFormat = format => { formats.push([args[1], format]); return range; };
+    return range;
+  };
+  for (const key of ['GA', 'SIDE', 'DIAGNOSIS', 'PROCEDURE']) {
+    sheet.validations[`2:${columns[key]}`] = 'inherited';
+  }
+  call('applyManagedRowFormat_', sheet, 2, 'MONTHLY', columns, { dayHeader: true });
+  const result = call('ensureMonthlyHeaderPresentation_', sheet, 2, columns, sheet.rows[1]);
+  assert.ok(result.ok);
+  assert.deepStrictEqual(setCalls, [columns.HOSPITAL, columns.CHART_NO]);
+  assert.deepStrictEqual(formats, [[columns.TIME, 'yyyy/m/d ddd']]);
+  for (const key of ['GA', 'SIDE', 'DIAGNOSIS', 'PROCEDURE']) {
+    assert.strictEqual(sheet.validations[`2:${columns[key]}`], undefined);
+  }
+  call('applyManagedRowFormat_', sheet, 3, 'MONTHLY', columns);
+  assert.deepStrictEqual(setCalls.slice(2), [columns.HOSPITAL, columns.GA, columns.SIDE, columns.DIAGNOSIS, columns.PROCEDURE]);
+  assert.deepStrictEqual(formats[1], [columns.TIME, '@']);
+}
+
 function testMonthlyClinicalIdentifiersDefaultToPlainText() {
   assert.deepStrictEqual(
     plain(evaluate('MONTHLY_TEXT_KEYS')),
@@ -3103,10 +3235,12 @@ function testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader() {
 function testTriggerRepairRemovesLegacyWritersAndPreservesOtherTriggersAndHandover() {
   const saved = { ...context.SpreadsheetApp }, oldScript = context.ScriptApp;
   const trigger = name => ({ getHandlerFunction: () => name });
-  let triggers = ['processRowChange', 'retryPendingCalendarSync', 'processMonthlyStructureChange', 'manualOtherTrigger'].map(trigger);
+  let enumerations = 0;
+  let triggers = ['processScheduleEdit', 'processRowChange', 'retryPendingCalendarSync',
+    'processMonthlyStructureChange', 'manualOtherTrigger', 'processScheduleEdit'].map(trigger);
   context.SpreadsheetApp.getActiveSpreadsheet = () => makeFakeSpreadsheet([]);
   context.ScriptApp = {
-    getProjectTriggers: () => triggers.slice(),
+    getProjectTriggers: () => { enumerations++; return triggers.slice(); },
     deleteTrigger: value => { triggers = triggers.filter(item => item !== value); },
     newTrigger: name => {
       const builder = { forSpreadsheet: () => builder, onEdit: () => builder,
@@ -3120,6 +3254,7 @@ function testTriggerRepairRemovesLegacyWritersAndPreservesOtherTriggersAndHandov
   try {
     const result = call('repairScheduleEditTrigger_');
     assert.strictEqual(result.onEdit, 'processScheduleEdit');
+    assert.strictEqual(enumerations, 1);
     assert.deepStrictEqual(triggers.map(value => value.getHandlerFunction()).sort(), ['manualOtherTrigger', 'processScheduleEdit']);
     assert.strictEqual(scriptPropertyStore.CALENDAR_ROW_REGISTRY_V2_CHUNK_1, 'legacy');
     assert.strictEqual(scriptPropertyStore.CALENDAR_SYNC_PENDING_V2, 'legacy');
@@ -3300,6 +3435,8 @@ const tests = [
   testFuAppendSameRequestCompletedBeforeLockIsReused,
   testFuAppendRevalidatesSourceAfterConfirmationAndVerifiesReadback,
   testMonthCreationSerializesDayAppendsAfterPrompt,
+  testAppendDayPreservesOccupiedTemplateAndHiddenIds,
+  testOnlyNewTemplatesSkipSlotInspection,
   testMultiRowPasteNormalizesEveryMonthlyTimeCell,
   testWholeMonthlyTimeNormalizationUsesBoundedBatchReads,
   testUnifiedSortRoutesWithoutChangingSortImplementations,
@@ -3334,6 +3471,9 @@ const tests = [
   testFuTagOptions,
   testColumnWidthsAndFonts,
   testExplicitColumnWidthsPreserveCustomColumns,
+  testBulkFormattingOnlyTargetsManagedColumnsInThreeRangeLists,
+  testScanRetainsUnlabelledTailWithoutReadingHeadersAgain,
+  testDayHeadersSkipPatientValidationAndTextTime,
   testMonthlyClinicalIdentifiersDefaultToPlainText,
   testMonthlyTextFormatsOnlyInitializeSystemCreatedRows,
   testMonthlyIolTextInputsHaveNoPostEditRewrite,

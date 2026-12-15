@@ -213,7 +213,7 @@ function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
       }
     }
   }
-  const addedBlocks = ensureDefaultMonthlyBlocks_(sheet, format.columns);
+  const addedBlocks = ensureDefaultMonthlyBlocks_(sheet, format.columns, created);
   return { sheet, created, addedBlocks, columns: format.columns };
 }
 
@@ -460,7 +460,8 @@ function insertSurgeryDateAtSelection() {
           currentSheet,
           insertRow,
           'MONTHLY',
-          columns
+          columns,
+          { dayHeader: true }
         );
         const presentation = ensureMonthlyHeaderPresentation_(
           currentSheet,
@@ -962,8 +963,9 @@ function parseConditionSuggestion_(condition) {
 }
 
 function getFuSourceForDialog_(sheet, row) {
-  const columns = getRequiredFuColumns_(sheet);
-  const lastColumn = Math.max(getLastHeaderColumn_(sheet), ...Object.values(columns));
+  const info = getFuColumnInfo_(sheet);
+  const columns = getRequiredFuColumns_(sheet, info);
+  const lastColumn = Math.max(info.lastColumn, ...Object.values(columns));
   const values = sheet.getRange(row, 1, 1, lastColumn).getValues()[0];
   const data = {
     chartNo: toCellText_(getRowFieldValue_(values, columns, 'CHART_NO')),
