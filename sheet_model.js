@@ -1236,6 +1236,20 @@ function buildMonthlyHeaderConditionalPredicate_(columns) {
   return `$${markerLetter}2="${markerValue}"`;
 }
 
+function buildOrphanIdentityRule_(sheet, columns, maxRows) {
+  // A name alone is valid, and a day header has a marker in CHART_NO.
+  // A native rule also reacts to API edits without an onEdit scan.
+  const length = key => `LEN(TRIM($${columnToLetter_(columns[key])}2&""))`;
+  const formula = `=AND(${length('CHART_NO')}=0,${length('NAME')}=0,` +
+    `OR(${length('EVENT_ID')}>0,${length('SYNC_ID')}>0),` +
+    `N("${CONDITIONAL_FORMAT_MARKER_PREFIX}ORPHAN_ID")=0)`;
+  return SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied(formula)
+    .setBackground('#FF8099')
+    .setRanges([sheet.getRange(2, 1, maxRows - 1, sheet.getMaxColumns())])
+    .build();
+}
+
 function applyFuConditionalFormats_(sheet, columns, lastColumn) {
   const maxRows = Math.max(sheet.getMaxRows(), 2);
   const dataRows = buildVisibleRangesExcludingColumns_(
@@ -1269,6 +1283,7 @@ function applyFuConditionalFormats_(sheet, columns, lastColumn) {
     `=AND(NOT(${redMatch}),NOT(${greenMatch}),${yellowMatch},` +
     `N("${CONDITIONAL_FORMAT_MARKER_PREFIX}FU_PLAN_YELLOW")=0)`;
   const systemRules = [
+    buildOrphanIdentityRule_(sheet, columns, maxRows),
     SpreadsheetApp.newConditionalFormatRule()
       .whenFormulaSatisfied(redFormula)
       .setBackground(PLAN_RED_BACKGROUND)
@@ -1339,6 +1354,7 @@ function applyMonthlyConditionalFormats_(sheet, columns, lastColumn) {
     `NOT(${redMatch}),NOT(${greenMatch}),${yellowMatch},` +
     `N("${marker('MONTH_PLAN_YELLOW')}")=0)`;
   const systemRules = [
+    buildOrphanIdentityRule_(sheet, columns, maxRows),
     SpreadsheetApp.newConditionalFormatRule()
       .whenFormulaSatisfied(headerFormula)
       .setBackground(MONTHLY_DATE_HEADER_BACKGROUND)

@@ -2931,6 +2931,73 @@ function testInsertDayWritesSelectedCampusAndRejectsDuplicateIdentityBeforeWriti
   }
 }
 
+function testEmptyDayUsesOnlyTheSelectedMonth() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const row = fields => headers.map(key => fields[key] || '');
+  const header = (day, id) => row({ '日期／報到時間': new Date(2026, 8, day),
+    '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: id.repeat(32) });
+  const sheet = new FakeSheet('202609', 401, [headers, header(1, 'a'),
+    row({ '姓名': '合成', ScheduleSyncId: 'b'.repeat(32), CalendarEventId: 'synthetic' }),
+    [], [], header(6, 'c')]);
+  const columns = call('getRequiredMonthlyColumns_', sheet);
+  const book = makeFakeSpreadsheet([sheet]);
+  book.getSheets = () => { throw new Error('Empty day must not enumerate the workbook'); };
+  book.getActiveSheet = () => sheet;
+  book.setActiveSheet = () => {};
+  sheet.setActiveRange = () => {};
+  sheet.getActiveRange = () => sheet.getRange(4, 1);
+  let writes = 0, prompts, interleave;
+  sheet.insertRowBefore = index => {
+    writes++;
+    sheet.rows.splice(index - 1, 0, []);
+  };
+  const saved = { runMenuAction_: context.runMenuAction_, withSheetOperationLock_: context.withSheetOperationLock_,
+    SpreadsheetApp: context.SpreadsheetApp, Utilities: context.Utilities };
+  context.SpreadsheetApp = { ...saved.SpreadsheetApp, getActiveSpreadsheet: () => book,
+    getUi: () => ({ Button: { OK: 'OK' }, ButtonSet: { OK_CANCEL: 'OK_CANCEL' },
+      prompt: () => ({ getSelectedButton: () => 'OK', getResponseText: () => prompts.shift() }),
+      alert: () => 'OK' }) };
+  context.runMenuAction_ = (_title, action) => action();
+  context.withSheetOperationLock_ = action => {
+    if (interleave) interleave();
+    return action();
+  };
+  const insert = () => {
+    prompts = ['20260903', '聯醫'];
+    return call('insertSurgeryDateAtSelection');
+  };
+  try {
+    sheet.setValueAt(3, columns.SYNC_ID, 'a'.repeat(32));
+    assert.throws(insert, /識別碼重複/);
+    sheet.setValueAt(3, columns.SYNC_ID, 'invalid');
+    assert.throws(insert, /格式無效/);
+    sheet.setValueAt(3, columns.SYNC_ID, 'b'.repeat(32));
+    sheet.setValueAt(3, columns.NAME, '');
+    assert.throws(insert, /只剩識別碼/);
+    sheet.setValueAt(3, columns.NAME, '合成');
+    sheet.rows.push(row({ '姓名': '合成乙', CalendarEventId: 'synthetic' }));
+    assert.throws(insert, /CalendarEventId 重複/);
+    sheet.rows.pop();
+    context.Utilities = { ...saved.Utilities, getUuid: () => 'c'.repeat(32) };
+    assert.throws(insert, /新刀日識別碼重複/);
+    context.Utilities = saved.Utilities;
+    interleave = () => sheet.setValueAt(5, columns.NAME, '插入新資料');
+    assert.throws(insert, /附近資料已變更/);
+    sheet.setValueAt(5, columns.NAME, '');
+    interleave = null;
+    assert.strictEqual(writes, 0);
+    const result = insert();
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.affectedRows.length, 0);
+    assert.strictEqual(writes, 1);
+    assert.strictEqual(sheet.valueAt(4, columns.HOSPITAL), '聯醫');
+    assert.strictEqual(sheet.valueAt(4, columns.EVENT_ID), '');
+    assert.strictEqual(sheet.valueAt(7, columns.SYNC_ID), 'c'.repeat(32));
+  } finally {
+    Object.assign(context, saved);
+  }
+}
+
 function testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader() {
   const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
   const row = fields => headers.map(key => fields[key] || '');
@@ -3214,6 +3281,7 @@ const tests = [
   testObsoleteCalendarMenusAndInternalScaffoldingAreRemoved,
   testIdentityScanDiagnosesExistingDuplicatesWithoutMigration,
   testInsertDayWritesSelectedCampusAndRejectsDuplicateIdentityBeforeWriting,
+  testEmptyDayUsesOnlyTheSelectedMonth,
   testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader,
   testTriggerRepairRemovesLegacyWritersAndPreservesOtherTriggersAndHandover,
   testVersionAndModuleSplit,

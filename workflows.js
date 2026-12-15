@@ -371,6 +371,8 @@ function insertSurgeryDateAtSelection() {
     }
     const activeRange = sheet.getActiveRange();
     const insertRow = activeRange.getRow();
+    const monthName = sheet.getName();
+    const monthId = sheet.getSheetId();
     if (insertRow < 2) {
       throw new Error('請選擇第 2 列以後的位置。');
     }
@@ -418,16 +420,20 @@ function insertSurgeryDateAtSelection() {
     const timer = createPerformancePhaseTimer_('選取列新增刀日');
     const result = withSheetOperationLock_(() => {
       timer.mark('取得鎖');
-      const currentSheet = getSheetById_(spreadsheet, sheet.getSheetId());
-      if (!currentSheet || currentSheet.getName() !== sheet.getName()) {
+      const currentSheet = spreadsheet.getSheetByName(monthName);
+      if (!currentSheet || currentSheet.getSheetId() !== monthId || isAnnualArchiveSheet_(currentSheet)) {
         throw new Error('月份分頁已變更，請重新操作。');
       }
       const syncId = newScheduleSyncId_();
-      const integrity = assertScheduleIntegrity_(spreadsheet, {
-        allowRepairableStructureActions: true,
-        dayInsertion: { sheetId: currentSheet.getSheetId(), syncId }
-      });
-      timer.mark('跨表檢查');
+      let integrityWarnings = [];
+      if (preview.affectedRows.length) {
+        const integrity = assertScheduleIntegrity_(spreadsheet, {
+          allowRepairableStructureActions: true,
+          dayInsertion: { sheetId: monthId, syncId }
+        });
+        integrityWarnings = integrity.warnings;
+        timer.mark('改歸刀日前跨表檢查');
+      }
       const refreshedPreview = buildSurgeryDateInsertionPreview_(
         currentSheet,
         insertRow,
@@ -437,6 +443,7 @@ function insertSurgeryDateAtSelection() {
       if (refreshedPreview.fingerprint !== preview.fingerprint) {
         throw new Error('選取位置附近資料已變更，請重新執行新增刀日。');
       }
+      if (!preview.affectedRows.length) checkEmptyDayInsertion_(refreshedPreview, syncId);
       const columns = refreshedPreview.columns;
       // Manual tail columns are part of the preview, never of this write.
       const lastColumn = Math.max(...Object.values(columns));
@@ -482,7 +489,7 @@ function insertSurgeryDateAtSelection() {
 
       const affectedRows = refreshedPreview.affectedRows.map(row => row + 1);
       return { ok: true, row: insertRow, dateKey: preview.dateKey,
-        duplicateRows: preview.duplicateRows, affectedRows, warnings: integrity.warnings };
+        duplicateRows: preview.duplicateRows, affectedRows, warnings: integrityWarnings };
     });
     timer.mark('讀回及釋放鎖').log();
     let focusNotice = '';

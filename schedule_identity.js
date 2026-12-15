@@ -61,6 +61,30 @@ function classifyScheduleIdentityRow_(info, values) {
   return chart || name ? 'PATIENT' : '';
 }
 
+// Adding a day without moving any data to a new block needs only the
+// current month's locked preview. Cross-tab reconciliation remains the
+// monitor's job. Reassignments still use the full preflight below.
+function checkEmptyDayInsertion_(preview, syncId) {
+  const { columns, scan } = preview;
+  if (preview.affectedRows.length) throw new Error('有資料將改歸新刀日，需先核對跨表綁定。');
+  const ids = new Set(), events = new Set();
+  const month = formatMonthKey_(preview.date);
+  scan.values.forEach((values, index) => {
+    const text = key => toCellText_(getRowFieldValue_(values, columns, key));
+    const id = text('SYNC_ID'), event = text('EVENT_ID');
+    const location = `${month} 第 ${scan.firstRow + index} 列`;
+    if (id && !/^[a-f0-9]{32}$/.test(id)) throw new Error(location + '識別碼格式無效。');
+    if (id && ids.has(id)) throw new Error(location + '識別碼重複。');
+    if (event && events.has(event)) throw new Error(location + ' CalendarEventId 重複。');
+    if ((id || event) && !text('CHART_NO') && !text('NAME')) {
+      throw new Error(location + '只剩識別碼，請核對玫紅色列是否為改期或取消。');
+    }
+    if (id) ids.add(id);
+    if (event) events.add(event);
+  });
+  if (ids.has(syncId)) throw new Error('新刀日識別碼重複，未插入刀日。');
+}
+
 function scanScheduleIdentities_(spreadsheet, dayInsertion) {
   const sheets = spreadsheet.getSheets().map(getScheduleIdentitySheetInfo_).filter(Boolean);
   const seen = Object.create(null);
