@@ -9,9 +9,9 @@ function sheetContract() {
   const labelsFor = (values, headers) => values.map(key => headers[key]);
   const widths = Object.fromEntries(Object.entries(plain(evaluate('MONTHLY_COLUMN_WIDTHS')))
     .map(([key, width]) => [config.MONTHLY_FIELD_HEADERS[key], width]));
-  function rulesFor(headers) {
-    const sheet = new FakeSheet('202610', 1, [headers, Array(headers.length).fill('')]);
-    const columns = call('getRequiredMonthlyColumns_', sheet);
+  function rulesFor(headers, kind = 'Monthly') {
+    const sheet = new FakeSheet(kind === 'Fu' ? 'FU' : '202610', 1, [headers, Array(headers.length).fill('')]);
+    const columns = call(`getRequired${kind}Columns_`, sheet);
     const saved = context.SpreadsheetApp.newConditionalFormatRule;
     context.SpreadsheetApp.newConditionalFormatRule = () => {
       const state = {};
@@ -19,19 +19,43 @@ function sheetContract() {
         whenFormulaSatisfied: value => { state.formula = value; return builder; },
         setBackground: value => { state.color = value.slice(1); return builder; },
         setBold: value => { state.bold = value; return builder; },
-        setRanges: values => { state.ranges = values.map(range => [range.getColumn() - 1,
-          range.getColumn() - 1 + range.getNumColumns()]); return builder; },
-        build: () => ({ bold: false, ...state })
+        setRanges: values => {
+          values.forEach(range => {
+            assert.equal(range.getRow(), 2);
+            assert.equal(range.getNumRows(), sheet.getMaxRows() - 1);
+          });
+          state.ranges = values.map(range => [range.getColumn() - 1, range.getColumn() - 1 + range.getNumColumns()]);
+          return builder;
+        },
+        build: () => ({ bold: false, ...state,
+          getBooleanCondition: () => ({ getCriteriaValues: () => [state.formula] }) })
       };
       return builder;
     };
     try {
-      call('applyMonthlyConditionalFormats_', sheet, columns, headers.length);
-      return plain(sheet.getConditionalFormatRules());
+      const custom = { getBooleanCondition: () => ({ getCriteriaValues: () => ['=TRUE'] }) };
+      sheet.setConditionalFormatRules([custom]);
+      for (let i = 0; i < 2; i++) call(`apply${kind}ConditionalFormats_`, sheet, columns, headers.length);
+      const rules = sheet.getConditionalFormatRules();
+      assert.equal(rules.at(-1), custom);
+      // The orphan alert is local to the GAS editor. Validate it separately
+      // before exporting the shared formatting rules for other consumers.
+      const [warning, ...shared] = plain(rules.slice(0, -1));
+      const ref = label => '$' + call('columnToLetter_', headers.indexOf(label) + 1) + '2';
+      assert.deepStrictEqual(warning, {
+        formula: `=AND(LEN(TRIM(${ref('病歷號')}&""))=0,LEN(TRIM(${ref('姓名')}&""))=0,` +
+          `OR(LEN(TRIM(${ref('CalendarEventId')}&""))>0,LEN(TRIM(${ref('ScheduleSyncId')}&""))>0),` +
+          'N("SURGERY_SYSTEM_CF_ORPHAN_ID")=0)',
+        color: 'FF8099', ranges: [[0, sheet.getMaxColumns()]], bold: false
+      });
+      assert.ok(shared.every(rule => !rule.formula.includes('ORPHAN_ID')));
+      return shared;
     } finally { context.SpreadsheetApp.newConditionalFormatRule = saved; }
   }
   const reordered = ['ScheduleSyncId', '人工備註', ...config.MONTHLY_HEADERS.filter(value =>
     value !== 'ScheduleSyncId' && value !== 'CalendarEventId'), 'CalendarEventId'];
+  rulesFor(config.HEADERS, 'Fu');
+  rulesFor([...config.HEADERS].reverse().concat('人工備註'), 'Fu');
   const months = ['202402', '202608', '202609', '202610', '202611', '202701'];
   const standardSheet = new FakeSheet('202610', 1, [config.MONTHLY_HEADERS]);
   return plain({

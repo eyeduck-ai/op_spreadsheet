@@ -136,26 +136,30 @@ function reorderManagedSheets_(spreadsheet) {
   return ordered.map(sheet => sheet.getName());
 }
 
-function meaningfulMonthlyWidth_(sheet) {
+function meaningfulMonthlyWidth_(sheet, headerWidth = getLastHeaderColumn_(sheet)) {
   const width = Math.max(sheet.getMaxColumns(), sheet.getLastColumn());
-  const range = sheet.getRange(1, 1, Math.max(1, sheet.getMaxRows()), width);
+  // Only cells to the right of the final header can extend the layout.
+  // Include the entire tail, even blank-looking formulas and note-only rows.
+  if (width <= headerWidth) return headerWidth;
+  const range = sheet.getRange(1, headerWidth + 1, Math.max(1, sheet.getMaxRows()), width - headerWidth);
   const values = range.getValues();
   const formulas = typeof range.getFormulas === 'function' ? range.getFormulas() : [];
   const notes = typeof range.getNotes === 'function' ? range.getNotes() : [];
-  let last = 0;
+  let last = headerWidth;
   values.forEach((row, rowIndex) => row.forEach((value, column) => {
     if ((value !== '' && value !== null && value !== undefined) ||
         (formulas[rowIndex] || [])[column] || (notes[rowIndex] || [])[column]) {
-      last = Math.max(last, column + 1);
+      last = Math.max(last, headerWidth + column + 1);
     }
   }));
   return Math.max(1, last);
 }
 
 function monthlyHeaderLayout_(sheet) {
-  const columns = getRequiredMonthlyColumns_(sheet);
-  const width = Math.max(meaningfulMonthlyWidth_(sheet), ...Object.values(columns));
-  const values = sheet.getRange(1, 1, 1, width).getValues()[0];
+  const info = getMonthlyColumnInfo_(sheet);
+  const columns = getRequiredMonthlyColumns_(sheet, info);
+  const width = Math.max(meaningfulMonthlyWidth_(sheet, info.lastColumn), ...Object.values(columns));
+  const values = Array.from({ length: width }, (_, i) => i < info.headers.length ? info.headers[i] : '');
   Object.keys(columns).forEach(key => {
     values[columns[key] - 1] = CONFIG.MONTHLY_FIELD_HEADERS[key];
   });
@@ -167,7 +171,7 @@ function getMonthlyCreationTemplate_(spreadsheet) {
     .sort((left, right) => right.getName().localeCompare(left.getName()));
   if (!sheets.length) return null;
   const layout = JSON.stringify(monthlyHeaderLayout_(sheets[0]));
-  if (sheets.some(sheet => JSON.stringify(monthlyHeaderLayout_(sheet)) !== layout)) {
+  if (sheets.slice(1).some(sheet => JSON.stringify(monthlyHeaderLayout_(sheet)) !== layout)) {
     throw new Error('月份刀表的臨床、技術或人工欄位位置不同；請先對齊所有月份欄位後再建立新月。');
   }
   return sheets[0];
@@ -188,9 +192,9 @@ function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
   let sheet = spreadsheet.getSheetByName(monthName);
   const created = !sheet;
   const template = created ? getMonthlyCreationTemplate_(spreadsheet) : null;
+  const width = template ? meaningfulMonthlyWidth_(template) : 0;
   if (!sheet) sheet = spreadsheet.insertSheet(monthName);
   if (template) {
-    const width = meaningfulMonthlyWidth_(template);
     ensureColumnCapacity_(sheet, width);
     template.getRange(1, 1, 1, width).copyTo(sheet.getRange(1, 1, 1, width));
   }
@@ -200,7 +204,6 @@ function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
     enableDiagnosisSummary: created
   });
   if (template) {
-    const width = meaningfulMonthlyWidth_(template);
     // Native header copy preserves formulas, manual headers, notes and formats.
     template.getRange(1, 1, 1, width).copyTo(sheet.getRange(1, 1, 1, width));
     format.columns = ensureManagedHeaders_(sheet, 'MONTHLY');
@@ -252,8 +255,9 @@ function buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital = HO
     throw new Error(`日期必須屬於 ${sheet.getName()}。`);
   }
   if (!CONFIG.HOSPITAL_OPTIONS.includes(hospital)) throw new Error('請選擇高榮或聯醫。');
-  const columns = getRequiredMonthlyColumns_(sheet);
-  const scan = scanMonthlyBlocks_(sheet, columns);
+  const info = getMonthlyColumnInfo_(sheet);
+  const columns = getRequiredMonthlyColumns_(sheet, info);
+  const scan = scanMonthlyBlocks_(sheet, columns, info.headers.length);
   const conflicts = getMonthlyStructureIssues_(sheet, scan)
     .filter(issue => issue.severity === 'conflict');
   if (conflicts.length) {
@@ -269,6 +273,7 @@ function buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital = HO
   const contextsByRow = {};
   scan.blocks.forEach(block => {
     block.patientRows.forEach(patient => {
+      if (patient.row < insertRow || patient.row >= endExclusive) return;
       contextsByRow[patient.row] = buildScheduleRowSnapshot_(
         sheet,
         patient,
@@ -278,6 +283,7 @@ function buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital = HO
     });
   });
   scan.orphans.forEach(patient => {
+    if (patient.row < insertRow || patient.row >= endExclusive) return;
     contextsByRow[patient.row] = buildScheduleRowSnapshot_(
       sheet,
       patient,
@@ -287,7 +293,6 @@ function buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital = HO
   });
   const affectedRows = Object.keys(contextsByRow)
     .map(Number)
-    .filter(row => row >= insertRow && row < endExclusive)
     .sort((left, right) => left - right);
   const patientRows = affectedRows.filter(row => {
     const context = contextsByRow[row];
@@ -337,6 +342,8 @@ function buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital = HO
     patientRows,
     fingerprint: sha256Hex_(JSON.stringify({
       sheetId: sheet.getSheetId(),
+      columns,
+      nextHeader: nextHeader && [nextHeader.row, nextHeader.blockKey],
       insertRow,
       dateKey,
       hospital,
@@ -364,6 +371,8 @@ function insertSurgeryDateAtSelection() {
     }
     const activeRange = sheet.getActiveRange();
     const insertRow = activeRange.getRow();
+    const monthName = sheet.getName();
+    const monthId = sheet.getSheetId();
     if (insertRow < 2) {
       throw new Error('請選擇第 2 列以後的位置。');
     }
@@ -384,12 +393,6 @@ function insertSurgeryDateAtSelection() {
     if (hospitalReply.getSelectedButton() !== ui.Button.OK) return { ok: false, cancelled: true };
     const hospital = toCellText_(hospitalReply.getResponseText());
     const preview = buildSurgeryDateInsertionPreview_(sheet, insertRow, date, hospital);
-    const globalIds = scanScheduleEventBindings_(spreadsheet);
-    if (globalIds.duplicateIds.length) {
-      throw new Error(
-        `CalendarEventId 重複：${globalIds.duplicateIds.join('、')}；未插入刀日。`
-      );
-    }
     const warnings = [];
     if (preview.duplicateRows.length) {
       warnings.push(
@@ -414,10 +417,22 @@ function insertSurgeryDateAtSelection() {
       }
     }
 
-    return withSheetOperationLock_(() => {
-      const currentSheet = getSheetById_(spreadsheet, sheet.getSheetId());
-      if (!currentSheet || currentSheet.getName() !== sheet.getName()) {
+    const timer = createPerformancePhaseTimer_('選取列新增刀日');
+    const result = withSheetOperationLock_(() => {
+      timer.mark('取得鎖');
+      const currentSheet = spreadsheet.getSheetByName(monthName);
+      if (!currentSheet || currentSheet.getSheetId() !== monthId || isAnnualArchiveSheet_(currentSheet)) {
         throw new Error('月份分頁已變更，請重新操作。');
+      }
+      const syncId = newScheduleSyncId_();
+      let integrityWarnings = [];
+      if (preview.affectedRows.length) {
+        const integrity = assertScheduleIntegrity_(spreadsheet, {
+          allowRepairableStructureActions: true,
+          dayInsertion: { sheetId: monthId, syncId }
+        });
+        integrityWarnings = integrity.warnings;
+        timer.mark('改歸刀日前跨表檢查');
       }
       const refreshedPreview = buildSurgeryDateInsertionPreview_(
         currentSheet,
@@ -428,24 +443,18 @@ function insertSurgeryDateAtSelection() {
       if (refreshedPreview.fingerprint !== preview.fingerprint) {
         throw new Error('選取位置附近資料已變更，請重新執行新增刀日。');
       }
-      assertScheduleIntegrity_(spreadsheet, { allowRepairableStructureActions: true });
+      if (!preview.affectedRows.length) checkEmptyDayInsertion_(refreshedPreview, syncId);
       const columns = refreshedPreview.columns;
-      const lastColumn = Math.max(
-        getLastHeaderColumn_(currentSheet),
-        ...Object.values(columns)
-      );
-      currentSheet.insertRowBefore(insertRow);
+      // Manual tail columns are part of the preview, never of this write.
+      const lastColumn = Math.max(...Object.values(columns));
+      timer.mark('重驗位置');
+      const values = Array(lastColumn).fill('');
+      setRowFieldValue_(values, columns, 'TIME', date);
+      setRowFieldValue_(values, columns, 'HOSPITAL', hospital);
+      setRowFieldValue_(values, columns, 'CHART_NO', MONTHLY_DATE_HEADER_MARKER);
+      setRowFieldValue_(values, columns, 'SYNC_ID', syncId);
       try {
-        const values = Array(lastColumn).fill('');
-        setRowFieldValue_(values, columns, 'TIME', date);
-        setRowFieldValue_(values, columns, 'HOSPITAL', hospital);
-        setRowFieldValue_(
-          values,
-          columns,
-          'CHART_NO',
-          MONTHLY_DATE_HEADER_MARKER
-        );
-        setRowFieldValue_(values, columns, 'SYNC_ID', newScheduleSyncId_());
+        currentSheet.insertRowBefore(insertRow);
         currentSheet.getRange(insertRow, 1, 1, lastColumn).setValues([values]);
         applyManagedRowFormat_(
           currentSheet,
@@ -462,21 +471,38 @@ function insertSurgeryDateAtSelection() {
         if (!presentation.ok) {
           throw new Error('新刀日標題格式或標記驗證失敗。');
         }
+        timer.mark('寫入');
+        const written = currentSheet.getRange(insertRow, 1, 1, lastColumn).getValues()[0];
+        const header = classifyMonthlyRowValues_(written, columns);
+        if (header.type !== MONTHLY_ROW_TYPES.DATE_HEADER ||
+            formatDateKey_(header.date) !== preview.dateKey ||
+            getRowFieldValue_(written, columns, 'HOSPITAL') !== hospital ||
+            getRowFieldValue_(written, columns, 'SYNC_ID') !== syncId) {
+          throw new Error('刀日內容與預期不符。');
+        }
       } catch (err) {
-        currentSheet.deleteRow(insertRow);
-        throw err;
+        // A timeout or concurrent edit can leave the row at a different position.
+        // Never delete a row by position when the outcome is uncertain.
+        throw new Error(`${currentSheet.getName()} 第 ${insertRow} 列寫入結果未確認，` +
+          `請先核對 ${preview.dateKey}／${hospital}，避免重複新增。${err.message}`);
       }
 
       const affectedRows = refreshedPreview.affectedRows.map(row => row + 1);
-      assertScheduleIntegrity_(spreadsheet, { allowRepairableStructureActions: true });
-      spreadsheet.setActiveSheet(currentSheet);
-      currentSheet.setActiveRange(
-        currentSheet.getRange(insertRow, columns.TIME)
-      );
-      ui.alert(`已在第 ${insertRow} 列建立 ${preview.dateKey}／${hospital}刀日。\n刀表已保存，日曆由指定主機監控後更新。`);
       return { ok: true, row: insertRow, dateKey: preview.dateKey,
-        duplicateRows: preview.duplicateRows, affectedRows };
+        duplicateRows: preview.duplicateRows, affectedRows, warnings: integrityWarnings };
     });
+    timer.mark('讀回及釋放鎖').log();
+    let focusNotice = '';
+    try {
+      spreadsheet.setActiveSheet(sheet);
+      sheet.setActiveRange(sheet.getRange(insertRow, preview.columns.TIME));
+    } catch (err) {
+      focusNotice = '\n畫面未能自動定位，請勿重複新增。';
+    }
+    const notice = result.warnings.length
+      ? '\n\n其他月份資料已保留，請另外核對。\n' + result.warnings.join('\n') : '';
+    ui.alert(`已在第 ${insertRow} 列建立 ${preview.dateKey}／${hospital}刀日。\n刀表已保存，日曆由指定主機監控後更新。` + focusNotice + notice);
+    return result;
   });
 }
 

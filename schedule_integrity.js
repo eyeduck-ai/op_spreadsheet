@@ -7,30 +7,36 @@ function parseScheduleDate_(value) {
   return parseFullDate_(value);
 }
 
-function scanScheduleEventBindings_(spreadsheet) {
-  const eventLocations = {}, structuralActions = [], structuralConflicts = [];
-  spreadsheet.getSheets().forEach(sheet => {
-    const name = sheet.getName();
-    const kind = isMainTrackingSheetName_(name) ? 'FU' : isMonthlySheetName_(name) ? 'MONTHLY' : '';
-    if (!kind) return;
-    const columns = kind === 'FU' ? getRequiredFuColumns_(sheet) : getRequiredMonthlyColumns_(sheet);
-    const width = Math.max(getLastHeaderColumn_(sheet), ...Object.values(columns));
-    const count = Math.max(0, sheet.getLastRow() - 1);
-    const values = count ? sheet.getRange(2, 1, count, width).getValues() : [];
+function scanScheduleEventBindings_(spreadsheet, snapshot) {
+  const eventLocations = Object.create(null), structuralActions = [], structuralConflicts = [];
+  const infos = snapshot || spreadsheet.getSheets().map(getScheduleIdentitySheetInfo_).filter(Boolean);
+  const archives = [];
+  infos.forEach(info => {
+    const { sheet, name, kind, managed, values, lastColumn } = info;
+    if (kind === 'ARCHIVE') {
+      if (isMonthlySheetName_(name) || isMainTrackingSheetName_(name)) {
+        throw new Error(`${name} 同時具有排程名稱與封存標記，請先核對。`);
+      }
+      archives.push(sheet);
+      return;
+    }
+    const columns = kind === 'FU' ? getRequiredFuColumns_(sheet, managed)
+      : getRequiredMonthlyColumns_(sheet, managed);
+    const sheetId = sheet.getSheetId();
     values.forEach((row, index) => {
       const id = toCellText_(getRowFieldValue_(row, columns, 'EVENT_ID'));
       if (id) {
         if (!eventLocations[id]) eventLocations[id] = [];
-        eventLocations[id].push({ sheetId: sheet.getSheetId(), row: index + 2, eventId: id });
+        eventLocations[id].push({ sheetId, row: index + 2, eventId: id });
       }
     });
     if (kind === 'MONTHLY') {
-      const scan = scanMonthlyBlocksFromValues_(sheet, columns, values, 2, width, count + 1);
+      const scan = scanMonthlyBlocksFromValues_(sheet, columns, values, 2, lastColumn, values.length + 1);
       getMonthlyStructureIssues_(sheet, scan).forEach(issue =>
         (issue.severity === 'action' ? structuralActions : structuralConflicts).push(issue));
     }
   });
-  getAnnualArchiveEventIdLocations_(spreadsheet).forEach(location => {
+  getAnnualArchiveEventIdLocations_(spreadsheet, archives).forEach(location => {
     if (!eventLocations[location.eventId]) eventLocations[location.eventId] = [];
     eventLocations[location.eventId].push(location);
   });
@@ -40,13 +46,15 @@ function scanScheduleEventBindings_(spreadsheet) {
 
 function assertScheduleIntegrity_(spreadsheet, options) {
   const settings = options || {};
-  const scan = scanScheduleEventBindings_(spreadsheet);
-  const identities = scanScheduleIdentities_(spreadsheet);
+  // One fresh snapshot per check. Do not reuse it across a dialog or a write.
+  const identities = scanScheduleIdentities_(spreadsheet, settings.dayInsertion);
+  const scan = scanScheduleEventBindings_(spreadsheet, identities.sheets);
   const issues = [...identities.conflicts, ...scan.duplicateIds.map(id => `CalendarEventId 重複：${id}`),
     ...scan.structuralConflicts.map(issue => issue.message || '刀日結構衝突')];
   if (!settings.allowRepairableStructureActions && scan.structuralActions.length) issues.push('刀日標題需修復');
   if (issues.length) throw new Error(issues.join('\n'));
-  return { ok: true, eventCount: Object.keys(scan.eventLocations).length, assigned: identities.assigned };
+  return { ok: true, eventCount: Object.keys(scan.eventLocations).length,
+    assigned: identities.assigned, warnings: identities.warnings };
 }
 
 function buildScheduleRowSnapshot_(sheet, patient, block, columns) {
@@ -108,13 +116,12 @@ function buildMonthlyCondition_(data, date) {
 
 function processScheduleEdit(e) {
   if (!e || !e.range) return;
-  if (isAnnualArchiveTransactionActive_()) return;
   const sheet = e.range.getSheet();
   const sheetName = sheet.getName();
-  if (isAnnualArchiveSheet_(sheet)) return;
   const isFu = isMainTrackingSheetName_(sheetName);
   const isMonthly = isMonthlySheetName_(sheetName);
   if (!isFu && !isMonthly) return;
+  if (isAnnualArchiveTransactionActive_() || isAnnualArchiveSheet_(sheet)) return;
   const kind = isFu ? 'FU' : 'MONTHLY';
   const columns = isFu
     ? getRequiredFuColumns_(sheet)
@@ -131,12 +138,6 @@ function processScheduleEdit(e) {
   const wrapTouched = touchedKeys.some(key => {
     return wrapKeys.indexOf(key) !== -1;
   });
-  const headerPresentationTouched = kind === 'MONTHLY' &&
-    isEditTouchingColumns_(
-      e.range,
-      columns,
-      ['TIME', 'HOSPITAL', 'CHART_NO']
-    );
   const start = Math.max(2, e.range.getRow());
   const end = e.range.getRow() + e.range.getNumRows() - 1;
   if (touchedKeys.length) {
@@ -151,13 +152,12 @@ function processScheduleEdit(e) {
     );
   }
 
-  // Normalize only the edited rows; no external synchronization is performed.
-  normalizeEditedTimes_(e, sheet, kind, columns);
-  if (headerPresentationTouched) {
-    const lastColumn = Math.max(
-      getLastHeaderColumn_(sheet),
-      ...Object.values(columns)
-    );
+  // Time normalization already checks every edited row for day headers,
+  // including pastes that also span the hospital and marker columns.
+  if (touchedKeys.includes('TIME')) {
+    normalizeEditedTimes_(e, sheet, kind, columns);
+  } else if (isMonthly && (touchedKeys.includes('HOSPITAL') || touchedKeys.includes('CHART_NO'))) {
+    const lastColumn = Math.max(...Object.values(columns));
     const rowCount = Math.max(0, end - start + 1);
     const values = rowCount
       ? sheet.getRange(start, 1, rowCount, lastColumn).getValues()

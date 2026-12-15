@@ -12,8 +12,12 @@ function getScheduleIdentitySheetInfo_(sheet) {
     : isMonthlySheetName_(name) ? 'MONTHLY' : '';
   if (!kind) return null;
   const headerRow = archive ? ANNUAL_ARCHIVE_HEADER_ROW : 1;
-  const lastColumn = Math.max(1, sheet.getLastColumn());
-  const headers = sheet.getRange(headerRow, 1, 1, lastColumn).getValues()[0].map(toCellText_);
+  const managed = archive ? null :
+    kind === 'FU' ? getFuColumnInfo_(sheet) : getMonthlyColumnInfo_(sheet);
+  const headers = (managed ? managed.headers :
+    sheet.getRange(headerRow, 1, 1, Math.max(1, sheet.getLastColumn())).getValues()[0]
+  ).map(toCellText_);
+  const lastColumn = headers.length;
   const byHeader = {};
   headers.forEach((value, index) => {
     if (!value) return;
@@ -23,7 +27,6 @@ function getScheduleIdentitySheetInfo_(sheet) {
   const headerByKey = kind === 'FU' ? CONFIG.FIELD_HEADERS : CONFIG.MONTHLY_FIELD_HEADERS;
   const columns = {};
   if (kind !== 'ARCHIVE') {
-    const managed = kind === 'FU' ? getFuColumnInfo_(sheet) : getMonthlyColumnInfo_(sheet);
     assertUniqueHeaders_(managed, name);
     Object.assign(columns, managed.columns);
   } else {
@@ -35,7 +38,7 @@ function getScheduleIdentitySheetInfo_(sheet) {
   const firstRow = headerRow + 1;
   const count = Math.max(0, sheet.getLastRow() - headerRow);
   const values = count ? sheet.getRange(firstRow, 1, count, lastColumn).getValues() : [];
-  return { sheet, name, kind, headerRow, headers, byHeader, columns, lastColumn, firstRow, values };
+  return { sheet, name, kind, headerRow, headers, byHeader, columns, managed, lastColumn, firstRow, values };
 }
 
 function classifyScheduleIdentityRow_(info, values) {
@@ -58,10 +61,35 @@ function classifyScheduleIdentityRow_(info, values) {
   return chart || name ? 'PATIENT' : '';
 }
 
-function scanScheduleIdentities_(spreadsheet) {
+// Adding a day without moving any data to a new block needs only the
+// current month's locked preview. Cross-tab reconciliation remains the
+// monitor's job. Reassignments still use the full preflight below.
+function checkEmptyDayInsertion_(preview, syncId) {
+  const { columns, scan } = preview;
+  if (preview.affectedRows.length) throw new Error('有資料將改歸新刀日，需先核對跨表綁定。');
+  const ids = new Set(), events = new Set();
+  const month = formatMonthKey_(preview.date);
+  scan.values.forEach((values, index) => {
+    const text = key => toCellText_(getRowFieldValue_(values, columns, key));
+    const id = text('SYNC_ID'), event = text('EVENT_ID');
+    const location = `${month} 第 ${scan.firstRow + index} 列`;
+    if (id && !/^[a-f0-9]{32}$/.test(id)) throw new Error(location + '識別碼格式無效。');
+    if (id && ids.has(id)) throw new Error(location + '識別碼重複。');
+    if (event && events.has(event)) throw new Error(location + ' CalendarEventId 重複。');
+    if ((id || event) && !text('CHART_NO') && !text('NAME')) {
+      throw new Error(location + '只剩識別碼，請核對玫紅色列是否為改期或取消。');
+    }
+    if (id) ids.add(id);
+    if (event) events.add(event);
+  });
+  if (ids.has(syncId)) throw new Error('新刀日識別碼重複，未插入刀日。');
+}
+
+function scanScheduleIdentities_(spreadsheet, dayInsertion) {
   const sheets = spreadsheet.getSheets().map(getScheduleIdentitySheetInfo_).filter(Boolean);
-  const seen = {};
+  const seen = Object.create(null);
   const conflicts = [];
+  const warnings = [];
   let assigned = 0;
   let missing = 0;
   sheets.forEach(info => {
@@ -74,11 +102,25 @@ function scanScheduleIdentities_(spreadsheet) {
         if (!/^[a-f0-9]{32}$/.test(id)) conflicts.push(`${info.name} 第 ${row} 列識別碼格式無效`);
         if (seen[id]) conflicts.push(`識別碼重複：${seen[id]} 與 ${info.name} 第 ${row} 列`);
         else seen[id] = `${info.name} 第 ${row} 列`;
-        if (!type) conflicts.push(`${info.name} 第 ${row} 列只剩識別碼，需人工確認`);
+        if (!type) {
+          // Only a different, untouched month can be downgraded to a warning.
+          // Both IDs still participate in workbook-wide duplicate checks.
+          const unrelated = dayInsertion && info.kind === 'MONTHLY' &&
+            info.sheet.getSheetId() !== dayInsertion.sheetId &&
+            values.every((value, i) => i + 1 === info.columns.SYNC_ID ||
+              i + 1 === info.columns.EVENT_ID || !toCellText_(value));
+          const detail = info.kind === 'MONTHLY'
+            ? '病歷號與姓名皆空白，請核對是否曾移動或清除病人資料。請保留隱藏欄。'
+            : '需人工確認。';
+          (unrelated ? warnings : conflicts).push(`${info.name} 第 ${row} 列只剩識別碼，${detail}`);
+        }
         assigned++;
       } else if (type) missing++;
       info.rows.push({ row, type, id });
     });
   });
-  return { sheets, conflicts, assigned, missing };
+  if (dayInsertion && seen[dayInsertion.syncId]) {
+    conflicts.push('新刀日識別碼重複，未插入刀日。');
+  }
+  return { sheets, conflicts, assigned, missing, warnings };
 }

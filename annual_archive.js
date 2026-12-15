@@ -194,10 +194,9 @@ function listArchivedMonthNames_(spreadsheet) {
   return result.sort();
 }
 
-function getAnnualArchiveEventIdLocations_(spreadsheet) {
+function getAnnualArchiveEventIdLocations_(spreadsheet, archives) {
   const locations = [];
-  spreadsheet.getSheets()
-    .filter(isAnnualArchiveSheet_)
+  (archives || spreadsheet.getSheets().filter(isAnnualArchiveSheet_))
     .forEach(sheet => {
       const info = getAnnualArchiveHeaderInfo_(sheet);
       const rowCount = Math.max(

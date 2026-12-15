@@ -691,7 +691,7 @@ function testIolListReadsOnlyRequestedDateDisplayRows() {
 }
 
 function testVersionAndModuleSplit() {
-  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.11.10');
+  assert.strictEqual(evaluate('CONFIG.VERSION'), '2026.12.15');
   assert.strictEqual(evaluate('typeof processRowChange'), 'function');
   assert.strictEqual(evaluate('typeof processCalendarStructureChange'), 'function');
   assert.strictEqual(evaluate('typeof createMonthlySurgerySheet'), 'function');
@@ -2931,6 +2931,175 @@ function testInsertDayWritesSelectedCampusAndRejectsDuplicateIdentityBeforeWriti
   }
 }
 
+function testEmptyDayUsesOnlyTheSelectedMonth() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const row = fields => headers.map(key => fields[key] || '');
+  const header = (day, id) => row({ '日期／報到時間': new Date(2026, 8, day),
+    '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: id.repeat(32) });
+  const sheet = new FakeSheet('202609', 401, [headers, header(1, 'a'),
+    row({ '姓名': '合成', ScheduleSyncId: 'b'.repeat(32), CalendarEventId: 'synthetic' }),
+    [], [], header(6, 'c')]);
+  const columns = call('getRequiredMonthlyColumns_', sheet);
+  const book = makeFakeSpreadsheet([sheet]);
+  book.getSheets = () => { throw new Error('Empty day must not enumerate the workbook'); };
+  book.getActiveSheet = () => sheet;
+  book.setActiveSheet = () => {};
+  sheet.setActiveRange = () => {};
+  sheet.getActiveRange = () => sheet.getRange(4, 1);
+  let writes = 0, prompts, interleave;
+  sheet.insertRowBefore = index => {
+    writes++;
+    sheet.rows.splice(index - 1, 0, []);
+  };
+  const saved = { runMenuAction_: context.runMenuAction_, withSheetOperationLock_: context.withSheetOperationLock_,
+    SpreadsheetApp: context.SpreadsheetApp, Utilities: context.Utilities };
+  context.SpreadsheetApp = { ...saved.SpreadsheetApp, getActiveSpreadsheet: () => book,
+    getUi: () => ({ Button: { OK: 'OK' }, ButtonSet: { OK_CANCEL: 'OK_CANCEL' },
+      prompt: () => ({ getSelectedButton: () => 'OK', getResponseText: () => prompts.shift() }),
+      alert: () => 'OK' }) };
+  context.runMenuAction_ = (_title, action) => action();
+  context.withSheetOperationLock_ = action => {
+    if (interleave) interleave();
+    return action();
+  };
+  const insert = () => {
+    prompts = ['20260903', '聯醫'];
+    return call('insertSurgeryDateAtSelection');
+  };
+  try {
+    sheet.setValueAt(3, columns.SYNC_ID, 'a'.repeat(32));
+    assert.throws(insert, /識別碼重複/);
+    sheet.setValueAt(3, columns.SYNC_ID, 'invalid');
+    assert.throws(insert, /格式無效/);
+    sheet.setValueAt(3, columns.SYNC_ID, 'b'.repeat(32));
+    sheet.setValueAt(3, columns.NAME, '');
+    assert.throws(insert, /只剩識別碼/);
+    sheet.setValueAt(3, columns.NAME, '合成');
+    sheet.rows.push(row({ '姓名': '合成乙', CalendarEventId: 'synthetic' }));
+    assert.throws(insert, /CalendarEventId 重複/);
+    sheet.rows.pop();
+    context.Utilities = { ...saved.Utilities, getUuid: () => 'c'.repeat(32) };
+    assert.throws(insert, /新刀日識別碼重複/);
+    context.Utilities = saved.Utilities;
+    interleave = () => sheet.setValueAt(5, columns.NAME, '插入新資料');
+    assert.throws(insert, /附近資料已變更/);
+    sheet.setValueAt(5, columns.NAME, '');
+    interleave = null;
+    assert.strictEqual(writes, 0);
+    const result = insert();
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.affectedRows.length, 0);
+    assert.strictEqual(writes, 1);
+    assert.strictEqual(sheet.valueAt(4, columns.HOSPITAL), '聯醫');
+    assert.strictEqual(sheet.valueAt(4, columns.EVENT_ID), '');
+    assert.strictEqual(sheet.valueAt(7, columns.SYNC_ID), 'c'.repeat(32));
+  } finally {
+    Object.assign(context, saved);
+  }
+}
+
+function testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader() {
+  const headers = plain(evaluate('CONFIG.MONTHLY_HEADERS')).reverse();
+  const row = fields => headers.map(key => fields[key] || '');
+  const day = (month, id) => row({ '日期／報到時間': new Date(2026, month - 1, 1),
+    '病歷號': '◆ 刀日', '醫院': '高榮', ScheduleSyncId: id.repeat(32) });
+  const remnants = row({ ScheduleSyncId: 'b'.repeat(32), CalendarEventId: 'synthetic-event' });
+  const other = new FakeSheet('202608', 301, [headers, day(8, 'a'), [], [], [], remnants]);
+  const sheet = new FakeSheet('202609', 302, [headers, day(9, 'c'), [],
+    row({ '姓名': '測試', ScheduleSyncId: 'd'.repeat(32) }).concat('人工資料')]);
+  const columns = call('getRequiredMonthlyColumns_', sheet);
+  const book = makeFakeSpreadsheet([other, sheet]);
+  const saved = { runMenuAction_: context.runMenuAction_, withSheetOperationLock_: context.withSheetOperationLock_,
+    SpreadsheetApp: context.SpreadsheetApp, Utilities: context.Utilities };
+  const alerts = [];
+  let inLock = false, reads = 0, writes = 0, prompts, beforeLock, corruptReadback = false;
+  const original = other.getRange.bind(other);
+  other.getRange = (...args) => {
+    const range = original(...args), getValues = range.getValues.bind(range);
+    range.getValues = () => {
+      if (range.getRow() === 2) reads++;
+      return getValues();
+    };
+    return range;
+  };
+  book.getActiveSheet = () => sheet;
+  book.setActiveSheet = () => { throw new Error('Selection unavailable'); };
+  sheet.getActiveRange = () => sheet.getRange(3, 1);
+  sheet.insertRowBefore = index => {
+    assert.ok(inLock);
+    writes++;
+    sheet.rows.splice(index - 1, 0, []);
+  };
+  const rangeOf = sheet.getRange.bind(sheet);
+  sheet.getRange = (...args) => {
+    const range = rangeOf(...args), getValues = range.getValues.bind(range);
+    if (range.getRow() === 3 && range.getColumn() === 1) {
+      assert.ok(range.getNumColumns() <= headers.length);
+      range.getValues = () => {
+        const values = getValues();
+        if (corruptReadback) values[0][columns.EVENT_ID - 1] = 'unexpected-event';
+        return values;
+      };
+    }
+    return range;
+  };
+  context.SpreadsheetApp = { ...saved.SpreadsheetApp, getActiveSpreadsheet: () => book,
+    getUi: () => ({ Button: { OK: 'OK' }, ButtonSet: { OK_CANCEL: 'OK_CANCEL' },
+      prompt: () => ({ getSelectedButton: () => 'OK', getResponseText: () => prompts.shift() }),
+      alert: text => { assert.ok(!inLock); alerts.push(text); return 'OK'; } }) };
+  context.runMenuAction_ = (_title, action) => action();
+  context.withSheetOperationLock_ = action => {
+    if (beforeLock) beforeLock();
+    inLock = true;
+    try { return action(); } finally { inLock = false; }
+  };
+  const insert = () => {
+    prompts = ['20260903', '聯醫'];
+    return call('insertSurgeryDateAtSelection');
+  };
+  try {
+    assert.throws(() => call('assertScheduleIntegrity_', book), /202608 第 6 列只剩識別碼/);
+    other.setValueAt(6, columns.SYNC_ID, 'invalid');
+    assert.throws(insert, /格式無效/);
+    other.setValueAt(6, columns.SYNC_ID, 'd'.repeat(32));
+    assert.throws(insert, /識別碼重複/);
+    other.setValueAt(6, columns.SYNC_ID, 'b'.repeat(32));
+    other.setValueAt(6, columns.MEMO, '手填');
+    assert.throws(insert, /只剩識別碼/);
+    other.setValueAt(6, columns.MEMO, '');
+    sheet.setValueAt(4, columns.EVENT_ID, 'synthetic-event');
+    assert.throws(insert, /CalendarEventId 重複/);
+    sheet.setValueAt(4, columns.EVENT_ID, '');
+    sheet.setValueAt(3, columns.SYNC_ID, 'e'.repeat(32));
+    assert.throws(insert, /202609 第 3 列只剩識別碼/);
+    sheet.setValueAt(3, columns.SYNC_ID, '');
+    context.Utilities = { ...saved.Utilities, getUuid: () => 'a'.repeat(32) };
+    assert.throws(insert, /新刀日識別碼重複/);
+    context.Utilities = saved.Utilities;
+    beforeLock = () => sheet.setValueAt(4, headers.length + 1, '改過的資料');
+    assert.throws(insert, /附近資料已變更/);
+    beforeLock = null;
+    assert.strictEqual(writes, 0);
+    const before = JSON.stringify(other.rows);
+    reads = 0;
+    const result = insert();
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(reads, 1);
+    assert.strictEqual(writes, 1);
+    assert.strictEqual(JSON.stringify(other.rows), before);
+    assert.strictEqual(sheet.valueAt(3, columns.HOSPITAL), '聯醫');
+    assert.strictEqual(sheet.valueAt(3, columns.EVENT_ID), '');
+    assert.strictEqual(sheet.valueAt(5, headers.length + 1), '改過的資料');
+    assert.match(alerts.at(-1), /已在第 3 列建立[\s\S]*未能自動定位[\s\S]*202608 第 6 列/);
+    assert.throws(() => call('assertScheduleIntegrity_', book), /只剩識別碼/);
+    corruptReadback = true;
+    assert.throws(insert, /寫入結果未確認[\s\S]*避免重複新增/);
+    assert.strictEqual(writes, 2);
+  } finally {
+    Object.assign(context, saved);
+  }
+}
+
 function testTriggerRepairRemovesLegacyWritersAndPreservesOtherTriggersAndHandover() {
   const saved = { ...context.SpreadsheetApp }, oldScript = context.ScriptApp;
   const trigger = name => ({ getHandlerFunction: () => name });
@@ -3112,6 +3281,8 @@ const tests = [
   testObsoleteCalendarMenusAndInternalScaffoldingAreRemoved,
   testIdentityScanDiagnosesExistingDuplicatesWithoutMigration,
   testInsertDayWritesSelectedCampusAndRejectsDuplicateIdentityBeforeWriting,
+  testEmptyDayUsesOnlyTheSelectedMonth,
+  testDayInsertionChecksUnrelatedIdsOnceAndVerifiesTheNewHeader,
   testTriggerRepairRemovesLegacyWritersAndPreservesOtherTriggersAndHandover,
   testVersionAndModuleSplit,
   testEightDigitDateInputOnlyInFunctions,
