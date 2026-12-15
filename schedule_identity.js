@@ -1,4 +1,6 @@
 /** Sheet-only identity validation. Existing-data migration belongs to the worker EXE. */
+const DUPLICATE_SCHEDULE_GUIDANCE = '請等候本機同步辨認原排程，若仍有警示再核對複製的列。';
+
 function newScheduleSyncId_() {
   const value = String(Utilities.getUuid()).replace(/-/g, '').toLowerCase();
   if (!/^[a-f0-9]{32}$/.test(value)) throw new Error('無法產生有效排程識別碼。');
@@ -21,6 +23,7 @@ function getScheduleIdentitySheetInfo_(sheet) {
   const byHeader = {};
   headers.forEach((value, index) => {
     if (!value) return;
+    if (archive && LEGACY_EVENT_ID_HEADERS.includes(value)) value = CONFIG.MONTHLY_FIELD_HEADERS.EVENT_ID;
     if (byHeader[value]) throw new Error(`${name} 欄名重複：${value}。`);
     byHeader[value] = index + 1;
   });
@@ -67,19 +70,21 @@ function classifyScheduleIdentityRow_(info, values) {
 function checkEmptyDayInsertion_(preview, syncId) {
   const { columns, scan } = preview;
   if (preview.affectedRows.length) throw new Error('有資料將改歸新刀日，需先核對跨表綁定。');
-  const ids = new Set(), events = new Set();
+  const ids = new Map(), events = new Set();
   const month = formatMonthKey_(preview.date);
   scan.values.forEach((values, index) => {
     const text = key => toCellText_(getRowFieldValue_(values, columns, key));
     const id = text('SYNC_ID'), event = text('EVENT_ID');
     const location = `${month} 第 ${scan.firstRow + index} 列`;
     if (id && !/^[a-f0-9]{32}$/.test(id)) throw new Error(location + '識別碼格式無效。');
-    if (id && ids.has(id)) throw new Error(location + '識別碼重複。');
+    if (id && ids.has(id)) {
+      throw new Error(`${ids.get(id)} 與 ${location}識別碼重複。${DUPLICATE_SCHEDULE_GUIDANCE}`);
+    }
     if (event && events.has(event)) throw new Error(location + ' CalendarEventId 重複。');
     if ((id || event) && !text('CHART_NO') && !text('NAME')) {
       throw new Error(location + '只剩識別碼，請核對玫紅色列是否為改期或取消。');
     }
-    if (id) ids.add(id);
+    if (id) ids.set(id, location);
     if (event) events.add(event);
   });
   if (ids.has(syncId)) throw new Error('新刀日識別碼重複，未插入刀日。');
@@ -100,7 +105,8 @@ function scanScheduleIdentities_(spreadsheet, dayInsertion) {
       const id = toCellText_(getRowFieldValue_(values, info.columns, 'SYNC_ID'));
       if (id) {
         if (!/^[a-f0-9]{32}$/.test(id)) conflicts.push(`${info.name} 第 ${row} 列識別碼格式無效`);
-        if (seen[id]) conflicts.push(`識別碼重複：${seen[id]} 與 ${info.name} 第 ${row} 列`);
+        if (seen[id]) conflicts.push(
+          `${seen[id]} 與 ${info.name} 第 ${row} 列識別碼重複。${DUPLICATE_SCHEDULE_GUIDANCE}`);
         else seen[id] = `${info.name} 第 ${row} 列`;
         if (!type) {
           // Only a different, untouched month can be downgraded to a warning.

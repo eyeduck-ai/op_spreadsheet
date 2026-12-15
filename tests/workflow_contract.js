@@ -38,9 +38,14 @@ function cells(sheet) {
 function workflowContract() {
   const config = plain(evaluate('CONFIG'));
   const labels = ['ScheduleSyncId', '人工備註', ...config.MONTHLY_HEADERS.filter(value =>
-    value !== 'ScheduleSyncId' && value !== 'CalendarEventId'), 'CalendarEventId'];
-  const template = nativeSheet('202610', 1, [labels]);
-  template.setNoteAt(1, 2, '人工表頭註記');
+    value !== 'ScheduleSyncId')];
+  const legacy = [labels[0], 'CalendarEventId', ...labels.slice(1)];
+  const template = nativeSheet('202610', 1, [legacy]);
+  template.setNoteAt(1, 3, '人工表頭註記');
+  template.getColumnWidth = col => 100 + col;
+  const oldColumns = call('getRequiredMonthlyColumns_', template);
+  const oldSummary = call('buildMonthlyDiagnosisSummaryFormula_', oldColumns);
+  template.setFormulaAt(1, oldColumns.DIAGNOSIS, oldSummary);
   const sheets = [template], spreadsheet = makeFakeSpreadsheet(sheets);
   spreadsheet.insertSheet = name => {
     const sheet = nativeSheet(name, sheets.length + 1, [[]]);
@@ -70,6 +75,12 @@ function workflowContract() {
     const sheet = created.sheet, columns = created.columns;
     assert.deepStrictEqual(sheet.rows[0], labels);
     assert.strictEqual(sheet.noteAt(1, 2), '人工表頭註記');
+    assert.strictEqual(sheet.columnWidths[1], 101);
+    assert.strictEqual(sheet.columnWidths[2], 103);
+    assert.strictEqual(template.formulaAt(1, oldColumns.DIAGNOSIS), oldSummary);
+    assert.notStrictEqual(sheet.formulaAt(1, columns.DIAGNOSIS), oldSummary);
+    assert.strictEqual(sheet.formulaAt(1, columns.DIAGNOSIS),
+      call('buildMonthlyDiagnosisSummaryFormula_', columns));
     const date = new Date(2026, 10, 16);
     const high = call('findOrCreateMonthlyBlock_', sheet, date, '高榮', columns);
     const union = call('findOrCreateMonthlyBlock_', sheet, date, '聯醫', columns);
@@ -79,9 +90,10 @@ function workflowContract() {
       { CHART_NO: 'TEST001', NAME: '合成甲', TIME: '08:30', HOSPITAL: '高榮', EVENT_ID: 'must-not-copy' }, columns);
     assert.strictEqual(newRow, union.row + 1);
     assert.strictEqual(sheet.valueAt(newRow, columns.HOSPITAL), '');
-    assert.strictEqual(sheet.valueAt(newRow, columns.EVENT_ID), '');
+    assert.strictEqual(columns.EVENT_ID, undefined);
+    assert.strictEqual(sheet.rows[newRow - 1].includes('must-not-copy'), false);
+    assert.deepStrictEqual(template.rows[0], legacy);
     const syncId = sheet.valueAt(newRow, columns.SYNC_ID);
-    sheet.setValueAt(newRow, columns.EVENT_ID, 'synthetic-original-event');
     sheet.setValueAt(newRow, 2, '人工欄位保留');
     const creation = sheets.map(cells);
     // Optional manual values survive moves; routing still follows the day header.
@@ -105,14 +117,15 @@ function workflowContract() {
     destination.rows[target.row] = moved;
     const located = call('locateCachedMonthlySchedule_', spreadsheet, { syncId }, { chartNo: 'TEST001' });
     assert.strictEqual(located.sheet, destination);
-    assert.strictEqual(destination.valueAt(located.row, targetCols.EVENT_ID), 'synthetic-original-event');
+    assert.strictEqual(targetCols.EVENT_ID, undefined);
+    assert.strictEqual(destination.valueAt(located.row, targetCols.SYNC_ID), syncId);
     assert.strictEqual(destination.valueAt(located.row, targetCols.TIME), '08:30');
     assert.strictEqual(destination.valueAt(located.row, targetCols.HOSPITAL), '聯醫');
     assert.strictEqual(destination.valueAt(located.row, 2), '人工欄位保留');
     assert.throws(() => call('locateCachedMonthlySchedule_', spreadsheet, { syncId }, { chartNo: 'WRONG' }), /病人已變更/);
     assert.strictEqual(call('scanScheduleIdentities_', spreadsheet).conflicts.length, 0);
     return { schema: 1, creation, moved: sheets.map(cells), patient_sync_id: syncId,
-      patient_event_id: 'synthetic-original-event', creation_date: '2026-11-16', creation_hospital: '聯醫',
+      patient_event_id: '', creation_date: '2026-11-16', creation_hospital: '聯醫',
       moved_date: '2026-12-07', moved_hospital: '高榮',
       patient_hospital_cells: { creation: '', moved: '聯醫' } };
   } finally {

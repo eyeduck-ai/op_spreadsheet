@@ -163,6 +163,7 @@ function monthlyHeaderLayout_(sheet) {
   Object.keys(columns).forEach(key => {
     values[columns[key] - 1] = CONFIG.MONTHLY_FIELD_HEADERS[key];
   });
+  if (columns.EVENT_ID) values.splice(columns.EVENT_ID - 1, 1);
   return values.map(value => toSingleLineText_(value).normalize('NFKC'));
 }
 
@@ -175,6 +176,18 @@ function getMonthlyCreationTemplate_(spreadsheet) {
     throw new Error('月份刀表的臨床、技術或人工欄位位置不同；請先對齊所有月份欄位後再建立新月。');
   }
   return sheets[0];
+}
+
+// Keep the template intact, including its legacy bindings. Only the new
+// month omits the optional event column, even when it sits among manual fields.
+function monthlyTemplateRanges_(template) {
+  const width = meaningfulMonthlyWidth_(template);
+  const event = getRequiredMonthlyColumns_(template).EVENT_ID;
+  if (!event) return [{ source: 1, target: 1, width }];
+  return [
+    { source: 1, target: 1, width: event - 1 },
+    { source: event + 1, target: event, width: width - event }
+  ].filter(range => range.width > 0);
 }
 
 function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
@@ -192,11 +205,14 @@ function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
   let sheet = spreadsheet.getSheetByName(monthName);
   const created = !sheet;
   const template = created ? getMonthlyCreationTemplate_(spreadsheet) : null;
-  const width = template ? meaningfulMonthlyWidth_(template) : 0;
+  const ranges = template ? monthlyTemplateRanges_(template) : [];
   if (!sheet) sheet = spreadsheet.insertSheet(monthName);
+  const copyHeaders = () => ranges.forEach(({ source, target, width }) => {
+    template.getRange(1, source, 1, width).copyTo(sheet.getRange(1, target, 1, width));
+  });
   if (template) {
-    ensureColumnCapacity_(sheet, width);
-    template.getRange(1, 1, 1, width).copyTo(sheet.getRange(1, 1, 1, width));
+    ensureColumnCapacity_(sheet, ranges.reduce((sum, range) => sum + range.width, 0));
+    copyHeaders();
   }
   const format = applyMonthlyFormatting_(sheet, {
     forceWidths: created,
@@ -205,12 +221,19 @@ function createOrInitializeMonthlySheet_(spreadsheet, monthName) {
   });
   if (template) {
     // Native header copy preserves formulas, manual headers, notes and formats.
-    template.getRange(1, 1, 1, width).copyTo(sheet.getRange(1, 1, 1, width));
+    copyHeaders();
     format.columns = ensureManagedHeaders_(sheet, 'MONTHLY');
+    // The managed summary uses absolute ranges. After a column shift, the
+    // native header copy still refers to the old template's column letters.
+    if (ranges.some(range => range.source !== range.target)) {
+      ensureMonthlyDiagnosisSummaryHeader_(sheet, format.columns, { enable: true });
+    }
     if (typeof template.getColumnWidth === 'function') {
-      for (let column = 1; column <= width; column++) {
-        sheet.setColumnWidth(column, template.getColumnWidth(column));
-      }
+      ranges.forEach(({ source, target, width }) => {
+        for (let offset = 0; offset < width; offset++) {
+          sheet.setColumnWidth(target + offset, template.getColumnWidth(source + offset));
+        }
+      });
     }
   }
   const addedBlocks = ensureDefaultMonthlyBlocks_(sheet, format.columns, created);
@@ -908,7 +931,7 @@ function addSelectedMonthlyRowToFu() {
     saved.sheet.setActiveRange(saved.sheet.getRange(saved.row, saved.columns.CHART_NO));
     SpreadsheetApp.getUi().alert(
       saved.reused ? `這次操作已建立 FU 第 ${saved.row} 列，已直接定位，未重複新增。` :
-        `已建立 FU 第 ${saved.row} 列；醫院、Tag、日期與 CalendarEventId 保持空白。`
+        `已建立 FU 第 ${saved.row} 列；醫院、Tag 與日期保持空白。`
     );
     return { ok: true, row: saved.row, reused: saved.reused, duplicates };
   });
@@ -1233,7 +1256,7 @@ function locateCachedMonthlySchedule_(spreadsheet, cached, identity) {
       matches.push({ sheet, row: patient.row, syncId: cached.syncId });
     }));
   });
-  if (matches.length > 1) throw new Error('相同請求的排程識別重複，請先核對。');
+  if (matches.length > 1) throw new Error('相同請求的排程識別重複。' + DUPLICATE_SCHEDULE_GUIDANCE);
   return matches[0] || null;
 }
 

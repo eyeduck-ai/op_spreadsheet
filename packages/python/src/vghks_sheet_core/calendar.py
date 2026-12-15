@@ -142,7 +142,9 @@ def scan(book, include_fu=True):
         except ValueError as exc:
             issues.append(str(exc))
             continue
-        required = {"病歷號", "姓名", SYNC_HEADER, EVENT_HEADER}
+        # CalendarEventId is a migration hint on legacy sheets. The worker
+        # resolves a missing hint against its durable per-UID local binding.
+        required = {"病歷號", "姓名", SYNC_HEADER}
         required.add("日期／報到時間" if kind == "MONTHLY" else "日期" if kind == "FU" else "ArchiveRowType")
         if kind == "MONTHLY":
             required.add("醫院")

@@ -108,22 +108,30 @@ def scan_identities(book):
     return {"by_id": by_id, "issues": issues}
 
 
+def _occupied(cell):
+    # Computed values may be spilled from a formula in a different column.
+    return bool(cell.get("userEnteredValue") or cell.get("effectiveValue") or cell.get("formattedValue")
+                or cell.get("note") or cell.get("textFormatRuns"))
+
+
 def _last_content_column(sheet, *, exclude=()):
     cols = header_columns(sheet, 5 if schema_kind(sheet)[0] == "archive" else 0)
     skipped = {cols[label] for label in exclude if label in cols}
     return max((index for row in sheet.get("rows", []) for index, cell in enumerate(row)
-                if index not in skipped and (cell.get("userEnteredValue") or cell.get("note") or cell.get("textFormatRuns"))), default=-1)
+                if index not in skipped and _occupied(cell)), default=-1)
 
 
 def _identity_target_columns(sheet, cols, target_columns=None):
-    """Predict ensure_identity_columns positions without changing the snapshot."""
-    result, last = {}, _last_content_column(sheet)
-    for label in (EVENT_ID_HEADER, SYNC_ID_HEADER):
-        col = cols.get(label)
-        if col is None:
-            col = (target_columns or {}).get(label, last + 1)
-            last = max(last, col)
-        result[label] = col
+    """Preserve existing legacy bindings; only the UID may need a new column."""
+    result = {}
+    if EVENT_ID_HEADER in cols:
+        result[EVENT_ID_HEADER] = cols[EVENT_ID_HEADER]
+    uid_col = cols.get(SYNC_ID_HEADER)
+    if uid_col is None:
+        uid_col = (target_columns or {}).get(SYNC_ID_HEADER)
+    if uid_col is None:
+        uid_col = _last_content_column(sheet) + 1
+    result[SYNC_ID_HEADER] = uid_col
     return result
 
 
@@ -165,17 +173,17 @@ def ensure_identity_columns(sheet, requests, *, hide=True, header_row=0, target_
         rows.append([])
     if EVENT_ID_HEADER in cols and text(rows[header_row][cols[EVENT_ID_HEADER]]) != EVENT_ID_HEADER:
         col = cols[EVENT_ID_HEADER]
+        if "stringValue" not in rows[header_row][col].get("userEnteredValue", {}):
+            raise ValueError("舊日曆事件欄標題無法安全調整，請先核對公式或來源資料。")
         rows[header_row][col]["userEnteredValue"] = {"stringValue": EVENT_ID_HEADER}
-        cols[EVENT_ID_HEADER] = col
         requests.append({"updateCells": {"range": {"sheetId": sheet["properties"]["sheetId"],
                          "startRowIndex": header_row, "endRowIndex": header_row + 1,
                          "startColumnIndex": col, "endColumnIndex": col + 1},
                          "rows": [{"values": [{"userEnteredValue": {"stringValue": EVENT_ID_HEADER}}]}], "fields": "userEnteredValue"}})
-    for label in (EVENT_ID_HEADER, SYNC_ID_HEADER):
+    for label, col in _identity_target_columns(sheet, cols, target_columns).items():
         if label not in cols:
             # Do not reuse an unnamed column: it may contain manual row data.
-            col = (target_columns or {}).get(label, _last_content_column(sheet) + 1)
-            if any(col < len(row) and (row[col].get("userEnteredValue") or row[col].get("note") or row[col].get("textFormatRuns")) for row in rows):
+            if any(col < len(row) and _occupied(row[col]) for row in rows):
                 raise ValueError("技術欄目的位置已有人工內容，請先對齊月表欄位。")
             extra = max(0, col + 1 - grid["columnCount"])
             if extra:
@@ -229,21 +237,17 @@ def set_row_identity(sheet, row_index, requests, *, sync_id=None, header_row=0, 
 def plan_identity_setup(book, *, include_archives=True):
     result, requests, issues = copy.deepcopy(book), [], []
     month_sheets = [s for s in result.get("sheets", []) if schema_kind(s)[0] == "month"]
-    technical = (*EVENT_ID_ALIASES, SYNC_ID_HEADER)
-    last_manual = -1
-    event_positions, uid_positions = [], []
+    # Align newly allocated UIDs across months without reserving a gap for
+    # CalendarEventId. Existing legacy columns still occupy real grid space.
+    uid_target = 0
     for sheet in month_sheets:
         try:
             cols = header_columns(sheet)
-            last_manual = max(last_manual, _last_content_column(sheet, exclude=technical))
-            event_positions.extend(cols[label] for label in EVENT_ID_ALIASES if label in cols)
-            if SYNC_ID_HEADER in cols:
-                uid_positions.append(cols[SYNC_ID_HEADER])
+            uid_target = max(uid_target, _last_content_column(sheet, exclude=(SYNC_ID_HEADER,)) + 1,
+                             cols.get(SYNC_ID_HEADER, 0))
         except ValueError:
             pass
-    event_target = max([last_manual + 1, *event_positions])
-    uid_target = max([last_manual + 1, event_target + 1, *uid_positions])
-    month_targets = {EVENT_ID_HEADER: event_target, SYNC_ID_HEADER: uid_target}
+    month_targets = {SYNC_ID_HEADER: uid_target}
     # Check the entire setup before even planning a hide/header/ID write. A
     # caller must never accidentally apply the unblocked part of a migration.
     for sheet in result.get("sheets", []):
@@ -272,8 +276,8 @@ def plan_identity_setup(book, *, include_archives=True):
                 issues.append({"code": "missing_archive_type", "sheet": sheet["properties"]["title"],
                                "reason": "封存分頁缺少 ArchiveRowType，請先核對原始封存格式。"})
                 continue
-            ensure_identity_columns(sheet, requests, header_row=header_row,
-                                    target_columns=month_targets if schema == "month" else None)
+            cols = ensure_identity_columns(sheet, requests, header_row=header_row,
+                                           target_columns=month_targets if schema == "month" else None)
             valid_block = schema != "month"
             for index, row in enumerate(sheet["rows"][header_row + 1:], header_row + 1):
                 kind = _kind(row, cols)
@@ -283,7 +287,7 @@ def plan_identity_setup(book, *, include_archives=True):
                     if kind in {"day", "invalid_header"}:
                         valid_block = kind == "day"
                 if kind in {"patient", "day"} and valid_block:
-                    col = header_columns(sheet, header_row)[SYNC_ID_HEADER]
+                    col = cols[SYNC_ID_HEADER]
                     if col < len(row) and text(row[col]).strip():
                         continue
                     try:

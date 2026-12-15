@@ -49,7 +49,7 @@ function assertScheduleIntegrity_(spreadsheet, options) {
   // One fresh snapshot per check. Do not reuse it across a dialog or a write.
   const identities = scanScheduleIdentities_(spreadsheet, settings.dayInsertion);
   const scan = scanScheduleEventBindings_(spreadsheet, identities.sheets);
-  const issues = [...identities.conflicts, ...scan.duplicateIds.map(id => `CalendarEventId 重複：${id}`),
+  const issues = [...identities.conflicts, ...(scan.duplicateIds.length ? ['CalendarEventId 重複，請先核對舊版刀表。'] : []),
     ...scan.structuralConflicts.map(issue => issue.message || '刀日結構衝突')];
   if (!settings.allowRepairableStructureActions && scan.structuralActions.length) issues.push('刀日標題需修復');
   if (issues.length) throw new Error(issues.join('\n'));

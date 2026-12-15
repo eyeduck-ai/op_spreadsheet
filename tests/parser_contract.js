@@ -13,7 +13,7 @@ function dateValue(input, type) {
 
 function parserContract() {
   const config = plain(evaluate('CONFIG'));
-  const headers = config.MONTHLY_HEADERS;
+  const headers = [...config.MONTHLY_HEADERS, 'CalendarEventId']; // Legacy date hybrids and aliases.
   const sheet = new FakeSheet('202610', 1, [headers]);
   const columns = call('getRequiredMonthlyColumns_', sheet);
   const dates = [
@@ -92,7 +92,7 @@ function templateChecks() {
   emptyTail.setNoteAt(8, config.MONTHLY_HEADERS.length + 4, '只有註記的人工尾欄');
   assert.strictEqual(call('monthlyHeaderLayout_', emptyTail).length, config.MONTHLY_HEADERS.length + 4);
   const reordered = ['ScheduleSyncId', '人工備註', ...config.MONTHLY_HEADERS.filter(value => value !== 'ScheduleSyncId')];
-  const older = new FakeSheet('202609', 10, [reordered]);
+  const older = new FakeSheet('202609', 10, [['日曆eventID', ...reordered]]);
   const latest = new FakeSheet('202610', 11, [reordered]);
   const diagnosis = call('getRequiredMonthlyColumns_', latest).DIAGNOSIS;
   latest.setFormulaAt(1, diagnosis, '=T(N("SURGERY_MONTHLY_DIAGNOSIS_SUMMARY_V2"))&"診斷"');
